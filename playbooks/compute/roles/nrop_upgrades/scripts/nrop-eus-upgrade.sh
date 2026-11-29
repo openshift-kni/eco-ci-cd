@@ -7,9 +7,21 @@ PHASE="${1:?Usage: nrop-eus-upgrade.sh <setup|unpause>}"
 if [[ "${PHASE}" == "unpause" ]]; then
     : "${OCP_FROM_MAJOR:?OCP_FROM_MAJOR is required}"
     : "${OCP_FROM_MINOR:?OCP_FROM_MINOR is required}"
+    : "${OCP_TARGET_VERSION:?OCP_TARGET_VERSION is required}"
     if [[ ! "${OCP_FROM_MAJOR}" =~ ^(0|[1-9][0-9]*)$ || ! "${OCP_FROM_MINOR}" =~ ^(0|[1-9][0-9]*)$ ]]; then
         echo "[ERROR] OCP_FROM_MAJOR and OCP_FROM_MINOR must be decimal integers without leading zeros." >&2
         exit 1
+    fi
+    if [[ ! "${OCP_TARGET_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+        echo "[ERROR] OCP_TARGET_VERSION must be a major.minor version." >&2
+        exit 1
+    fi
+    target_major=$(echo "${OCP_TARGET_VERSION}" | cut -d. -f1)
+    target_minor=$(echo "${OCP_TARGET_VERSION}" | cut -d. -f2)
+    USE_CUSTOM_SELINUX=false
+    if [[ "${OCP_FROM_MAJOR}" -eq 4 && "${OCP_FROM_MINOR}" -lt 18 ]] &&
+       [[ "${target_major}" -gt 4 || ( "${target_major}" -eq 4 && "${target_minor}" -ge 18 ) ]]; then
+        USE_CUSTOM_SELINUX=true
     fi
 fi
 NROP_MCP_TARGET="${NROP_MCP_TARGET:-worker}"
@@ -180,16 +192,16 @@ phase_setup() {
 
 phase_unpause() {
     echo "[INFO] === EUS UNPAUSE WORKERS ==="
-    if [[ "${OCP_FROM_MAJOR}" -eq 4 && "${OCP_FROM_MINOR}" -lt 18 ]]; then
-        echo "[INFO] Source ${OCP_FROM_MAJOR}.${OCP_FROM_MINOR} is below 4.18. Setting the custom SELinux policy before workers move."
+    if [[ "${USE_CUSTOM_SELINUX}" == "true" ]]; then
+        echo "[INFO] Upgrade crosses 4.18. Setting the custom SELinux policy before workers move."
         patch_selinux add
     else
-        echo "[INFO] Source ${OCP_FROM_MAJOR}.${OCP_FROM_MINOR} uses the built-in SELinux policy. Skipping the annotation."
+        echo "[INFO] Upgrade does not cross 4.18. Skipping the SELinux annotation."
     fi
     resume_nrop_reconciliation
     set_worker_paused false
     wait_for_worker_mcp
-    if [[ "${OCP_FROM_MAJOR}" -eq 4 && "${OCP_FROM_MINOR}" -lt 18 ]]; then
+    if [[ "${USE_CUSTOM_SELINUX}" == "true" ]]; then
         patch_selinux remove
     fi
     oc get mcp -o wide

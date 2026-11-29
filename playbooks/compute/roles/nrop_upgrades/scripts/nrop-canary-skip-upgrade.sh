@@ -6,13 +6,25 @@
 set -ex
 
 PHASE="${1:?Usage: nrop-canary-skip-upgrade.sh <setup|migrate|cleanup|normalize>}"
-# The SELinux policy changed at 4.18; migration and cleanup need the source version.
+# The legacy SELinux annotation is needed only when the upgrade crosses 4.18.
 if [[ "${PHASE}" == "migrate" || "${PHASE}" == "cleanup" ]]; then
     : "${OCP_FROM_MAJOR:?OCP_FROM_MAJOR is required}"
     : "${OCP_FROM_MINOR:?OCP_FROM_MINOR is required}"
+    : "${OCP_TARGET_VERSION:?OCP_TARGET_VERSION is required}"
     if [[ ! "${OCP_FROM_MAJOR}" =~ ^(0|[1-9][0-9]*)$ || ! "${OCP_FROM_MINOR}" =~ ^(0|[1-9][0-9]*)$ ]]; then
         echo "[ERROR] OCP_FROM_MAJOR and OCP_FROM_MINOR must be decimal integers without leading zeros." >&2
         exit 1
+    fi
+    if [[ ! "${OCP_TARGET_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+        echo "[ERROR] OCP_TARGET_VERSION must be a major.minor version." >&2
+        exit 1
+    fi
+    target_major=$(echo "${OCP_TARGET_VERSION}" | cut -d. -f1)
+    target_minor=$(echo "${OCP_TARGET_VERSION}" | cut -d. -f2)
+    USE_CUSTOM_SELINUX=false
+    if [[ "${OCP_FROM_MAJOR}" -eq 4 && "${OCP_FROM_MINOR}" -lt 18 ]] &&
+       [[ "${target_major}" -gt 4 || ( "${target_major}" -eq 4 && "${target_minor}" -ge 18 ) ]]; then
+        USE_CUSTOM_SELINUX=true
     fi
 fi
 NROP_MCP_TARGET="${NROP_MCP_TARGET:-worker}"
@@ -507,8 +519,8 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/nrop-canary-migrate.sh"
 phase_cleanup() {
     echo "[INFO] === CANARY CLEANUP PHASE ==="
 
-    if [[ "${OCP_FROM_MAJOR}" -eq 4 && "${OCP_FROM_MINOR}" -lt 18 ]]; then
-        echo "[INFO] Step 13: Removing custom SELinux annotation from NROP CR worker nodeGroup (was required for pre-4.18 source)"
+    if [[ "${USE_CUSTOM_SELINUX}" == "true" ]]; then
+        echo "[INFO] Step 13: Removing the custom SELinux annotation from the NROP CR worker nodeGroup"
         cat <<EOF > "${ARTIFACTS_DIR}/nrop-cr-cleanup-selinux.yaml"
 apiVersion: nodetopology.openshift.io/v1
 kind: NUMAResourcesOperator
@@ -534,7 +546,7 @@ EOF
         fi
         echo "[VERIFY] SELinux annotation removed from NROP CR worker nodeGroup"
     else
-        echo "[INFO] Step 13: Skipping SELinux annotation removal (not added for source ${OCP_FROM_MAJOR}.${OCP_FROM_MINOR})"
+        echo "[INFO] Step 13: Skipping SELinux annotation removal (not added for this upgrade)"
     fi
 
     echo "[INFO] Step 14: Moving all nodes back to ${NROP_MCP_TARGET} MCP"

@@ -88,6 +88,13 @@
         kind: ClusterVersion
         name: version
       register: _cv
+      # The spoke API can restart while post-install configuration settles.
+      until:
+        - _cv is succeeded
+        - _cv.resources | default([]) | length == 1
+      retries: 2
+      delay: 60
+      timeout: 120
 
     - name: Set release image facts
       ansible.builtin.set_fact:

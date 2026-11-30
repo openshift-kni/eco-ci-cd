@@ -1,0 +1,359 @@
+---
+## Disclaimer:
+# This playbook is not officially supported and comes with no guarantees.
+# Use it at your own risk. Ensure you test thoroughly in your environment
+# before deploying to production.
+
+# -----------------------------------------------------------------------------
+# Playbook Name: Run IBI Deployment Types tests
+# Description  : Runs the eco-gotests Deployment Types suite on an installed IBI
+#                target using the existing launcher-preparation playbook.
+#                A completed test result (pass or fail) is saved for final
+#                verification after reporting. Setup, execution and collection
+#                errors fail this playbook immediately so the CI step can be
+#                retried without producing a stale result file.
+#
+# Prerequisites:
+#   - Exactly one target bastion in the inventory
+#   - IBI cluster deployed and managed by the hub
+#   - Hub kubeconfig accessible on the bastion at <base>/auth/<filename> (dirname used for hub_clusterconfigs_path)
+#   - eco-gotests container image available in the disconnected registry
+#   - Caller (Prow step) must pre-create ibi_report_dir and initialise ibi_result_file to 125
+#
+# Key Tasks:
+#   - Validate all required inputs
+#   - Initialize the result file to 125 (incomplete) before any work begins
+#   - Read the spoke admin kubeconfig from ACM and write it privately
+#   - Prepare the eco-gotests launcher via nested ansible-playbook invocation
+#   - Patch the launcher to remove interactive TTY allocation for CI execution
+#   - Execute the Deployment Types suite; retain runner.log on the bastion
+#   - Always: collect setup and runner logs (redacting bastion identity), fetch
+#             all test reports from the bastion
+#   - Classify the JUnit result to distinguish completed failures from suite errors
+#   - Publish the JUnit report and the validated result for final verification
+#
+# Usage:
+#   ansible-playbook ./playbooks/ran/ibi-deploymenttypes.yml \
+#     -i ./inventories/ocp-deployment/build-inventory.py \
+#     -e @deploymenttypes-vars.yml
+#
+# Required variables:
+#   ibi_hub_kubeconfig  # string: Absolute path to the hub kubeconfig on the bastion (required)
+#   ibi_spoke_cluster   # string: Managed target cluster name (Kubernetes DNS-label format) (required)
+#   ibi_work_dir        # string: Absolute bastion directory for the launcher; recreated each run (required)
+#   ibi_report_dir      # string: Absolute controller directory for logs and report/ tree (required)
+#   ibi_result_file     # string: Absolute controller path for the final numeric test result (required)
+#
+# Optional variables:
+#   ibi_deploymenttypes_inventory  # string: Inventory for launcher preparation (default: inventories/ocp-deployment/build-inventory.py)
+#
+# Outputs (all written to ibi_report_dir on the controller):
+#   setup.log                              — launcher preparation output with bastion identity redacted
+#   runner.log                             — eco-gotests launcher stdout/stderr with bastion identity redacted
+#   report/**                              — all test reports fetched from the bastion
+#   ibi_result_file                        — 0 = passed, 1 = completed test failure, 125 = incomplete
+#   ibi_work_dir/junit/deploymenttypes.xml — Ginkgo JUnit report for the final verifier (on bastion)
+
+- name: Run IBI Deployment Types and collect results
+  hosts: bastion
+  gather_facts: false
+  tasks:
+    - name: Prepare and execute Deployment Types with retained diagnostics
+      # An unreachable task must still reach cleanup. Required results are
+      # checked explicitly before execution or publication can proceed.
+      ignore_unreachable: true
+      block:
+        - name: Create private spoke kubeconfig outside the launcher directory
+          ansible.builtin.tempfile:
+            state: file
+            prefix: ibi-deploymenttypes-kubeconfig.
+          register: ibi_deploymenttypes_kubeconfig
+
+        - name: Require a private kubeconfig path
+          ansible.builtin.assert:
+            that:
+              - ibi_deploymenttypes_kubeconfig is not unreachable
+              - ibi_deploymenttypes_kubeconfig.path is defined
+            fail_msg: Could not create a private kubeconfig file on the bastion.
+
+        - name: Read the target admin kubeconfig secret
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ ibi_hub_kubeconfig }}"
+            api_version: v1
+            kind: Secret
+            namespace: "{{ ibi_spoke_cluster }}"
+            name: "{{ ibi_spoke_cluster }}-admin-kubeconfig"
+          register: ibi_deploymenttypes_secret
+          no_log: true
+
+        - name: Require the target admin kubeconfig
+          ansible.builtin.assert:
+            that:
+              - ibi_deploymenttypes_secret.resources | default([]) | length == 1
+              - ibi_deploymenttypes_secret.resources[0].data.kubeconfig | default('') | length > 0
+            fail_msg: Could not retrieve the spoke admin kubeconfig from ACM.
+
+        - name: Write the private spoke kubeconfig
+          ansible.builtin.copy:
+            dest: "{{ ibi_deploymenttypes_kubeconfig.path }}"
+            content: "{{ ibi_deploymenttypes_secret.resources[0].data.kubeconfig | b64decode }}"
+            mode: '0600'
+          register: ibi_deploymenttypes_kubeconfig_copy
+          no_log: true
+          diff: false
+
+        - name: Require a reachable bastion before launcher preparation
+          ansible.builtin.assert:
+            that:
+              - ibi_deploymenttypes_kubeconfig_copy is not unreachable
+            fail_msg: Bastion became unreachable while writing the spoke kubeconfig.
+
+        - name: Prepare the existing eco-gotests launcher
+          ansible.builtin.command:
+            argv:
+              - timeout
+              - --kill-after=10s
+              - 1800s
+              - "{{ ansible_playbook_python }}"
+              - -m
+              - ansible.cli.playbook
+              - "{{ playbook_dir }}/../deploy-run-eco-gotests.yaml"
+              - -i
+              - "{{ ibi_deploymenttypes_inventory | default(playbook_dir ~ '/../../inventories/ocp-deployment/build-inventory.py') }}"
+              - --extra-vars
+              - "{{ ibi_deploymenttypes_launcher_vars | to_json }}"
+            chdir: "{{ playbook_dir }}/../.."
+          vars:
+            ibi_deploymenttypes_launcher_vars:
+              kubeconfig: "{{ ibi_deploymenttypes_kubeconfig.path }}"
+              hub_clusterconfigs_path: "{{ ibi_hub_kubeconfig | dirname | dirname }}"
+              eco_gotest_dir: "{{ ibi_work_dir }}"
+              features: deploymenttypes
+              labels: '!no-container'
+              eco_gotests_tag: latest
+              test_timeout: 3h
+              eco_worker_label: ''
+              eco_cnf_core_net_switch_user: ''
+              eco_cnf_core_net_switch_pass: ''
+              eco_cnf_core_net_switch_ip: ''
+              eco_cnf_core_net_mlb_addr_list: ''
+              switch_lag_names: ''
+              report_test_case_tag: test_id
+              report_parameter_tag: parameters
+              report_tc_prefix: ibi
+              additional_test_env_variables: >-
+                -e ECO_CNF_RAN_SKIP_TLS_VERIFY=true
+                -e ECO_CNF_RAN_ACM_OPERATOR_NAMESPACE=open-cluster-management
+                -e ECO_TEST_TRACE=true -e ECO_VERBOSE_SCRIPT=true
+          delegate_to: localhost
+          become: false
+          register: ibi_deploymenttypes_prepare
+          changed_when: true
+          no_log: true
+
+        - name: Remove interactive TTY allocation from the launcher
+          ansible.builtin.replace:
+            path: "{{ ibi_work_dir }}/eco-gotests-run.sh"
+            regexp: 'podman run -it '
+            replace: 'podman run -i '
+          register: ibi_deploymenttypes_launcher_patch
+
+        - name: Require successful launcher preparation
+          ansible.builtin.assert:
+            that:
+              - ibi_deploymenttypes_prepare.rc | default(125) | int == 0
+            fail_msg: Deployment Types launcher preparation failed; inspect setup.log.
+
+        - name: Require a reachable launcher with TTY removed for CI
+          ansible.builtin.assert:
+            that:
+              - ibi_deploymenttypes_launcher_patch is not unreachable
+              - ibi_deploymenttypes_launcher_patch is changed
+            fail_msg: >-
+              Cannot configure the Deployment Types launcher for CI execution.
+              Verify that eco-gotests-run.sh contains 'podman run -it '.
+
+        - name: Execute Deployment Types retaining launcher output
+          ansible.builtin.shell:
+            cmd: exec ./eco-gotests-run.sh > runner.log 2>&1
+            chdir: "{{ ibi_work_dir }}"
+          async: 11100
+          poll: 30
+          register: ibi_deploymenttypes_run
+          changed_when: true
+          failed_when: false
+
+        - name: Require a completed test runner
+          ansible.builtin.assert:
+            that:
+              - ibi_deploymenttypes_run is not unreachable
+              - ibi_deploymenttypes_run.rc | default(125) | int in [0, 1]
+            fail_msg: Deployment Types did not finish with a test exit status of 0 or 1; inspect runner.log.
+
+      always:
+        - name: Collect diagnostics and remove the private kubeconfig
+          block:
+            - name: Collect launcher diagnostics before fetching test reports
+              vars:
+                ibi_deploymenttypes_bastion_address: "{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}"
+                ibi_deploymenttypes_bastion_login: "{{ hostvars[inventory_hostname].ansible_user | default('') }}@{{ ibi_deploymenttypes_bastion_address }}"
+              block:
+                - name: Save launcher preparation output with bastion identity redacted
+                  ansible.builtin.copy:
+                    dest: "{{ ibi_report_dir }}/setup.log"
+                    content: >-
+                      {{ ((ibi_deploymenttypes_prepare.stdout | default('')) ~ '\n' ~
+                          (ibi_deploymenttypes_prepare.stderr | default('')))
+                         | replace(ibi_deploymenttypes_bastion_login, '<bastion>')
+                         | replace(ibi_deploymenttypes_bastion_address, '<bastion>') }}
+                    mode: '0600'
+                  delegate_to: localhost
+                  become: false
+                  when: ibi_deploymenttypes_prepare is defined
+                  no_log: true
+
+                - name: Inspect retained launcher output
+                  ansible.builtin.stat:
+                    path: "{{ ibi_work_dir }}/runner.log"
+                  register: ibi_deploymenttypes_runner_log
+
+                - name: Read retained launcher output
+                  ansible.builtin.slurp:
+                    src: "{{ ibi_work_dir }}/runner.log"
+                  register: ibi_deploymenttypes_console
+                  when: ibi_deploymenttypes_runner_log.stat.exists | default(false)
+                  no_log: true
+
+                - name: Save launcher output with bastion identity redacted
+                  ansible.builtin.copy:
+                    dest: "{{ ibi_report_dir }}/runner.log"
+                    content: >-
+                      {{ ibi_deploymenttypes_console.content | b64decode
+                         | replace(ibi_deploymenttypes_bastion_login, '<bastion>')
+                         | replace(ibi_deploymenttypes_bastion_address, '<bastion>') }}
+                    mode: '0600'
+                  delegate_to: localhost
+                  become: false
+                  vars:
+                    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+                  when: ibi_deploymenttypes_runner_log.stat.exists | default(false)
+
+                - name: Require launcher output after a completed runner
+                  ansible.builtin.assert:
+                    that:
+                      - ibi_deploymenttypes_runner_log is not unreachable
+                      - ibi_deploymenttypes_run.rc is not defined or ibi_deploymenttypes_runner_log.stat.exists | default(false)
+                    fail_msg: Cannot collect the Deployment Types launcher output.
+              rescue:
+                - name: Retain the diagnostic collection failure
+                  ansible.builtin.set_fact:
+                    ibi_deploymenttypes_diagnostics_failed: true
+
+            - name: Discover retained test reports
+              ansible.builtin.find:
+                paths: "{{ ibi_work_dir }}/report"
+                recurse: true
+                hidden: true
+                file_type: file
+              register: ibi_deploymenttypes_reports
+
+            - name: Require reachable and complete report discovery
+              ansible.builtin.assert:
+                that:
+                  - ibi_deploymenttypes_reports is not unreachable
+                  - ibi_deploymenttypes_reports.skipped_paths | default({}) | length == 0
+                  - ibi_deploymenttypes_reports.files | default([]) | length > 0
+                fail_msg: Cannot discover Deployment Types reports; inspect setup.log and runner.log.
+
+            - name: Fetch test reports preserving relative paths
+              ansible.builtin.fetch:
+                src: "{{ item.path }}"
+                dest: "{{ ibi_report_dir }}/report/{{ item.path | relpath(ibi_work_dir ~ '/report') }}"
+                flat: true
+              loop: "{{ ibi_deploymenttypes_reports.files }}"
+              loop_control:
+                label: "{{ item.path | relpath(ibi_work_dir ~ '/report') }}"
+              register: ibi_deploymenttypes_collection
+
+            - name: Require successful log and report collection
+              ansible.builtin.assert:
+                that:
+                  - not (ibi_deploymenttypes_diagnostics_failed | default(false))
+                  - ibi_deploymenttypes_collection is not unreachable
+                  - ibi_deploymenttypes_collection.results | selectattr('unreachable', 'defined') | selectattr('unreachable') | list | length == 0
+                  - ibi_deploymenttypes_collection.results | selectattr('failed', 'defined') | selectattr('failed') | list | length == 0
+                fail_msg: Deployment Types log or report collection failed; successfully collected artifacts are retained.
+
+          always:
+            - name: Remove the private spoke kubeconfig
+              ansible.builtin.file:
+                path: "{{ ibi_deploymenttypes_kubeconfig.path }}"
+                state: absent
+              when: ibi_deploymenttypes_kubeconfig.path is defined
+              register: ibi_deploymenttypes_cleanup
+
+            - name: Require private kubeconfig cleanup
+              ansible.builtin.assert:
+                that:
+                  - ibi_deploymenttypes_cleanup is not unreachable
+                fail_msg: Cannot confirm removal of the temporary Deployment Types kubeconfig.
+
+    - name: Verify the Ginkgo JUnit report was collected
+      ansible.builtin.stat:
+        path: "{{ ibi_report_dir }}/report/deployment_suite_test_junit.xml"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      register: ibi_deploymenttypes_junit_stat
+
+    - name: Require a nonempty Ginkgo JUnit report
+      ansible.builtin.assert:
+        that:
+          - ibi_deploymenttypes_junit_stat.stat.exists | default(false)
+          - ibi_deploymenttypes_junit_stat.stat.size | default(0) | int > 0
+        fail_msg: deployment_suite_test_junit.xml was not collected from the test reports; inspect runner.log.
+
+    - name: Distinguish completed tests from suite or execution failures
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../../scripts/ran/ibi-deploymenttypes-classify.py"
+          - "{{ ibi_report_dir }}/report/deployment_suite_test_junit.xml"
+          - "{{ ibi_deploymenttypes_run.rc | string }}"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      changed_when: false
+      register: ibi_deploymenttypes_result
+
+    - name: Create the JUnit-only directory for final verification
+      ansible.builtin.file:
+        path: "{{ ibi_work_dir }}/junit"
+        state: directory
+        mode: '0700'
+
+    - name: Publish only the Ginkgo JUnit report for final verification
+      ansible.builtin.copy:
+        src: "{{ ibi_work_dir }}/report/deployment_suite_test_junit.xml"
+        dest: "{{ ibi_work_dir }}/junit/deploymenttypes.xml"
+        remote_src: true
+        mode: '0600'
+
+    - name: Save the completed test result for verification after reporting
+      ansible.builtin.copy:
+        dest: "{{ ibi_result_file }}"
+        content: "{{ ibi_deploymenttypes_result.stdout | trim }}\n"
+        mode: '0600'
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+    - name: Display Deployment Types outcome
+      ansible.builtin.debug:
+        msg: >-
+          Deployment Types completed and reports were collected; saved test result
+          {{ ibi_deploymenttypes_result.stdout | trim }}. Final verification enforces
+          this result after reporting.

@@ -50,7 +50,7 @@
 #     (default: 5.0)
 # - lvm_storage_device_class: LVMS device class name (default: vg1)
 # - lvm_storage_device_paths: list of block devices for the LVMS volume group
-#     (default: [/dev/vda2])
+#     (default: [/dev/vdb])
 # - storage_class_name: StorageClass used for AgentServiceConfig PVCs
 #     (default: lvms-{{ lvm_storage_device_class }})
 # - agent_service_db_storage_size: AgentServiceConfig databaseStorage size (default: 10Gi)
@@ -102,7 +102,7 @@
 
 - name: Configure Hypershift Cluster
   hosts: bastion
-  gather_facts: true
+  gather_facts: false
   environment:
     K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
   vars:
@@ -111,7 +111,7 @@
     lvm_storage_device_class: "vg1"
     storage_class_name: "lvms-{{ lvm_storage_device_class }}"
     lvm_storage_device_paths:
-      - /dev/vda2
+      - /dev/vdb
   tasks:
     - name: Create MultiClusterEngine custom resource
       kubernetes.core.k8s:

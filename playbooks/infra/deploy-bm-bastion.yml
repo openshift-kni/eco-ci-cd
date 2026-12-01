@@ -179,6 +179,9 @@
       ansible.builtin.dnf:
         name: "*"
         state: latest # noqa package-latest
+        # keep the podman-4 pin from setup-bastion.yml, podman5 on RHEL9 is broken
+        exclude:
+          - podman*
 
     - name: Configure network connection baremetal
       become: true

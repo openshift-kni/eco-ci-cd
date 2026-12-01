@@ -5,8 +5,12 @@ WORKDIR /eco-ci-cd
 # https://docs.ansible.com/projects/ansible/latest/reference_appendices/config.html#envvar-ANSIBLE_ALLOW_BROKEN_CONDITIONALS
 ENV ANSIBLE_ALLOW_BROKEN_CONDITIONALS=True
 
-# Install required packages 
-RUN dnf -y install --setopt=install_weak_deps=False --setopt=tsdocs=False \
+# Install required packages
+# distro-sync first: CI builds swap the base image for ocp/ubi:9, which can ship a
+# python3 newer than the one in the ubi-9 repos. Installing python3-devel then fails
+# on the python3-libs version mismatch, so align python3 with the repo content first.
+RUN dnf -y distro-sync --setopt=install_weak_deps=False python3 python3-libs \
+    && dnf -y install --setopt=install_weak_deps=False --setopt=tsdocs=False \
     git \
     sshpass \
     python3 \

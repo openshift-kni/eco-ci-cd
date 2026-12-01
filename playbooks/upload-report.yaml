@@ -280,6 +280,7 @@
                 REPORTPORTAL_TOKEN: "{{ report_portal_key | trim }}"
               register: report_portal_upload
               failed_when: report_portal_upload.rc != 0
+              no_log: true
           rescue:
             - name: Keep the uploader work directory after a failed upload
               ansible.builtin.set_fact:

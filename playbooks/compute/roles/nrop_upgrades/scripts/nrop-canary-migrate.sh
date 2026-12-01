@@ -135,7 +135,24 @@ EOF
         echo "[INFO] Node ${node} migrated and verified successfully (${current}/${node_count})"
     done
 
-    wait_for_nrop_healthy 60 10
+    # NROP can remain Progressing while the regular pool is deliberately paused.
+    # Verify the mixed state here; normalization requires full NROP health later.
+    wait_for_mcp_stable "${UPGRADE_MCP_NAME}" 120 30
+    local regular_mcp nrop_status
+    if ! regular_mcp=$(oc get mcp "${NROP_MCP_TARGET}" -o json) || ! jq -e '
+        .spec.paused == true and
+        ([.status.conditions[]? | select(.type == "Degraded")] | length == 1 and .[0].status == "False")' <<< "${regular_mcp}" >/dev/null; then
+        echo "[FATAL] Regular MCP ${NROP_MCP_TARGET} must be paused and not degraded during canary migration"
+        oc get mcp "${NROP_MCP_TARGET}" -o yaml || true
+        return 1
+    fi
+    if ! nrop_status=$(oc get numaresourcesoperator numaresourcesoperator -o json) || ! jq -e '
+        [.status.conditions[]? | select(.type == "Degraded")] | length == 1 and .[0].status == "False"' <<< "${nrop_status}" >/dev/null; then
+        echo "[FATAL] NROP must report Degraded=False during canary migration"
+        oc get numaresourcesoperator numaresourcesoperator -o yaml || true
+        return 1
+    fi
+    echo "[VERIFY] Canary mixed state verified; full NROP health requires cleanup and normalization"
     collect_migration_summary "migrate-end"
     echo "[INFO] === CANARY MIGRATE WORKERS PHASE COMPLETE ==="
 }

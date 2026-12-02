@@ -1,0 +1,293 @@
+## Disclaimer:
+# This playbook is not officially supported and comes with no guarantees.
+# Use it at your own risk. Ensure you test thoroughly in your environment
+# before deploying to production.
+
+# This Ansible playbook creates a HyperShift hosted cluster on an existing
+# management cluster using the Agent (assisted-service) provider. It provisions
+# all required Kubernetes resources: namespaces, secrets, HostedCluster,
+# InfraEnv, and NodePool, then waits for the cluster to become Ready.
+
+## Overview:
+# This playbook automates the creation of a HyperShift hosted cluster. It includes:
+# - Namespace creation: creates the clusters and clusters-<spoke_cluster_name>
+#     namespaces required by HyperShift and the Agent provider.
+# - Secret creation: creates the pull-secret (in both namespaces) and SSH key
+#     secret consumed by the HostedCluster and InfraEnv resources.
+# - OCP version resolution: uses the ocp_version_facts role to resolve the
+#     release image pull spec from a version string or pull spec.
+# - HostedCluster: creates the HostedCluster CR with Agent platform, OVNKubernetes
+#     networking, and Route-based service publishing for APIServer, OAuthServer,
+#     Konnectivity, Ignition, and OIDC.
+# - InfraEnv: creates the InfraEnv CR so that bare-metal hosts booted with the
+#     discovery image can register as Agent CRs in the hosted control plane namespace.
+# - NodePool: creates the NodePool CR that selects available Agents as worker nodes
+#     for the hosted cluster.
+# - Control plane wait: polls the HostedCluster until EtcdAvailable and
+#     KubeAPIServerAvailable are both True (up to 60 minutes). Full cluster
+#     readiness (Ready:True) requires worker nodes from the NodePool, which
+#     depends on agents registering via the InfraEnv discovery ISO.
+# - Kubeconfig: fetches the spoke cluster admin kubeconfig from the
+#     <spoke_cluster_name>-admin-kubeconfig secret and saves it to
+#     /tmp/<spoke_cluster_name>-kubeconfig on the bastion.
+
+## Prerequisites:
+# - Ansible 2.10+ installed on the control node.
+# - An OpenShift management cluster with HyperShift and multicluster-engine
+#     operators installed (see deploy-hypershift.yml).
+# - A kubeconfig granting administrative access to the management cluster.
+# - Bare-metal or virtual hosts booted with the assisted-service discovery image
+#     and registered as Agent CRs in the clusters-<spoke_cluster_name> namespace,
+#     with enough agents available to satisfy node_pool_replicas.
+# - DNS records configured:
+#     api.<spoke_cluster_name>.<base_dns_domain>  -> management cluster ingress IP
+#     *.apps.<spoke_cluster_name>.<base_dns_domain> -> management cluster ingress IP
+
+## Required variables:
+# - kubeconfig: path to the kubeconfig file of the management cluster
+# - cluster_name: name of the management cluster
+# - spoke_cluster_name: name of the hosted cluster to create
+# - release: OCP release version (e.g. "4.17" or "4.17.9")
+# - pull_secret_string: base64-encoded pull secret (dockerconfigjson format)
+# - node_pool_replicas: number of worker nodes to provision (must match available agents)
+# - metallb_lb_ip: IP address to assign to the hosted cluster router LoadBalancer service
+#     (e.g. "10.6.222.9"). Must be a free IP on the management cluster network.
+
+## Optional variables:
+# - arch: CPU architecture for the InfraEnv and release image (default: x86_64)
+# - base_dns_domain: base DNS domain (default: from inventory host_vars/bastion)
+# - release_age_max_days: maximum age in days for the release image (default: 10000)
+
+## Example usage:
+# ansible-playbook ./playbooks/hypershift_create_cluster.yml \
+#   -i ./inventories/ocp-deployment/build-inventory.py \
+#   -e "kubeconfig=/path/to/kubeconfig" \
+#   -e "cluster_name=hub-cluster" \
+#   -e "spoke_cluster_name=my-hosted-cluster" \
+#   -e "release=4.17" \
+#   -e "pull_secret_string=<base64-encoded-pull-secret>" \
+#   -e "node_pool_replicas=2" \
+
+
+- name: Configure Hypershift Cluster
+  hosts: bastion
+  gather_facts: false
+  environment:
+    K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
+  vars:
+    spoke_kubeconfig_folder: "/home/telcov10n/project/generated/{{ spoke_cluster_name }}/auth"
+
+  tasks:
+    - name: Ensure cluster_name is defined
+      ansible.builtin.assert:
+        that:
+          - cluster_name is defined
+        fail_msg: "cluster_name variable must be defined"
+
+    - name: Ensure spoke_cluster_name is defined
+      ansible.builtin.assert:
+        that:
+          - spoke_cluster_name is defined
+        fail_msg: "spoke_cluster_name variable must be defined"
+
+    - name: Create Cluster DNS string
+      ansible.builtin.set_fact:
+        spoke_cluster_dns: "{{ spoke_cluster_name }}.{{ base_dns_domain }}"
+
+    - name: Print cluster DNS string
+      ansible.builtin.debug:
+        msg: "Cluster DNS: {{ spoke_cluster_dns }}"
+
+    - name: Set SSH public key for Hypershift cluster
+      ansible.builtin.set_fact:
+        hypershift_ssh_public_key: "{{ ssh_public_key }}"
+
+    - name: Set pull secret for Hypershift cluster
+      ansible.builtin.set_fact:
+        hypershift_pull_secret: "{{ pull_secret_string }}"
+      no_log: true
+
+    - name: Set OCP version facts
+      ansible.builtin.import_role:
+        name: ocp_version_facts
+      vars:
+        ocp_version_facts_release: "{{ release }}"
+        ocp_version_release_age_max_days: "{{ release_age_max_days | default(10000) | int }}"
+        ocp_version_facts_arch: "{{ arch | default('x86_64') }}"
+
+    - name: Create Cluster Namespace
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ item }}"
+      loop:
+        - "clusters"
+        - "clusters-{{ spoke_cluster_name }}"
+
+    - name: Create Hypershift Cluster pull string secret
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ spoke_cluster_name }}-pull-secret"
+            namespace: "{{ item }}"
+          type: kubernetes.io/dockerconfigjson
+          data:
+            .dockerconfigjson: "{{ hypershift_pull_secret }}"
+      loop:
+        - clusters
+        - "clusters-{{ spoke_cluster_name }}"
+      no_log: true
+
+    - name: Create Hypershift Cluster SSH key secret
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ spoke_cluster_name }}-ssh-key"
+            namespace: clusters
+          type: Opaque
+          stringData:
+            id_rsa.pub: "{{ hypershift_ssh_public_key }}"
+
+
+    - name: Create Hypershift Cluster
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: hypershift.openshift.io/v1beta1
+          kind: HostedCluster
+          metadata:
+            name: "{{ spoke_cluster_name }}"
+            namespace: "clusters"
+          spec:
+            release:
+              image: "{{ ocp_version_facts_pull_spec }}"
+            pullSecret:
+              name: "{{ spoke_cluster_name }}-pull-secret"
+            sshKey:
+              name: "{{ spoke_cluster_name }}-ssh-key"
+            dns:
+              baseDomain: "{{ spoke_cluster_dns }}"
+            fips: false
+            controllerAvailabilityPolicy: SingleReplica
+            infrastructureAvailabilityPolicy: SingleReplica
+            networking:
+              networkType: OVNKubernetes
+              clusterNetwork:
+                - cidr: 10.132.0.0/14
+              serviceNetwork:
+                - cidr: 172.31.0.0/16
+            platform:
+              type: Agent
+              agent:
+                agentNamespace: "clusters-{{ spoke_cluster_name }}"
+            services:
+              - service: APIServer
+                servicePublishingStrategy:
+                  type: Route
+                  route:
+                    hostname: "api.{{ spoke_cluster_dns }}"
+              - service: OAuthServer
+                servicePublishingStrategy:
+                  type: Route
+              - service: Konnectivity
+                servicePublishingStrategy:
+                  type: Route
+              - service: Ignition
+                servicePublishingStrategy:
+                  type: Route
+              - service: OIDC
+                servicePublishingStrategy:
+                  type: Route
+
+    - name: Create Hypershift InfraEnv
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: agent-install.openshift.io/v1beta1
+          kind: InfraEnv
+          metadata:
+            name: "{{ spoke_cluster_name }}"
+            namespace: "clusters-{{ spoke_cluster_name }}"
+          spec:
+            cpuArchitecture: "{{ arch | default('x86_64') }}"
+            pullSecretRef:
+              name: "{{ spoke_cluster_name }}-pull-secret"
+            sshAuthorizedKey: "{{ hypershift_ssh_public_key }}"
+      no_log: true
+
+    - name: Create Hypershift NodePool
+      kubernetes.core.k8s:
+        state: present
+        resource_definition: |
+          apiVersion: hypershift.openshift.io/v1beta1
+          kind: NodePool
+          metadata:
+            name: {{ spoke_cluster_name }}
+            namespace: clusters
+          spec:
+            clusterName: {{ spoke_cluster_name }}
+            replicas: {{ node_pool_replicas | default(0) | int }}
+            release:
+              image: {{ ocp_version_facts_pull_spec }}
+            platform:
+              type: Agent
+              agent:
+                agentLabelSelector:
+                  matchLabels: {}
+            management:
+              upgradeType: InPlace
+
+    - name: Ensure Hypershift control plane is available
+      kubernetes.core.k8s_info:
+        api_version: hypershift.openshift.io/v1beta1
+        kind: HostedCluster
+        name: "{{ spoke_cluster_name }}"
+        namespace: "clusters"
+      register: hypershift_cluster_info
+      until: >-
+        hypershift_cluster_info.resources | length > 0 and
+        hypershift_cluster_info.resources[0].status is defined and
+        hypershift_cluster_info.resources[0].status.conditions is defined and
+        hypershift_cluster_info.resources[0].status.conditions |
+          selectattr('type', 'equalto', 'EtcdAvailable') |
+          selectattr('status', 'equalto', 'True') |
+          list | length > 0 and
+        hypershift_cluster_info.resources[0].status.conditions |
+          selectattr('type', 'equalto', 'KubeAPIServerAvailable') |
+          selectattr('status', 'equalto', 'True') |
+          list | length > 0
+      retries: 60
+      delay: 60
+
+    - name: Fetch spoke kubeconfig secret
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Secret
+        name: "{{ spoke_cluster_name }}-admin-kubeconfig"
+        namespace: clusters
+      register: spoke_kubeconfig_secret
+      until: spoke_kubeconfig_secret.resources | length > 0
+      retries: 10
+      delay: 30
+
+    - name: Create Directory for spoke kubeconfig
+      ansible.builtin.file:
+        path: "{{ spoke_kubeconfig_folder }}/"
+        state: directory
+        recurse: true
+        mode: "0755"
+
+    - name: Save spoke kubeconfig to file
+      ansible.builtin.copy:
+        content: "{{ spoke_kubeconfig_secret.resources[0].data.kubeconfig | b64decode }}"
+        dest: "{{ spoke_kubeconfig_folder }}/kubeconfig"
+        mode: "0600"

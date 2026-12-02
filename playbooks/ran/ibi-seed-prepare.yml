@@ -25,7 +25,7 @@
 #   - Create output directories and remove any stale result files on the controller
 #   - Import ibu-prepare-spoke-sno.yml to retrieve kubeconfig and fix CoreOS extensions image
 #   - Retry failed ClusterVersion reads, then validate the completed seed version
-#     (five retries, 10-second delay, 120-second action timeout including SSH overhead;
+#     (five retries, 60-second delay, 120-second action timeout including SSH overhead;
 #     action timeouts and unreachable hosts stop immediately)
 #   - Require successful extensions-image lookup and copy when the shared preparation enables them
 #   - Write the validated version to ibi_seed_version_file on the controller
@@ -122,10 +122,11 @@
             kind: ClusterVersion
             name: version
           register: _ibi_seed_query
+          # Allow the seed API to recover while post-install configuration settles.
           # Retry returned module failures; the timeout bounds a hung task action.
           until: _ibi_seed_query is succeeded
           retries: 5
-          delay: 10
+          delay: 60
           timeout: 120
           no_log: true
           ignore_unreachable: true

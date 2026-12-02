@@ -19,7 +19,7 @@
 #          and <shared>/ibi-reportportal-url when the uploader returns a launch URL.
 # Raw uploader output is retained on the target bastion in a private
 # /tmp/ibi-report-diagnostics.* directory, outside shared uploader cleanup.
-# Only timing, masked command status, request IDs and the private file path
+# Only timing, command exit status and the private file path
 # are published in reporting-status.json; raw output may contain credentials.
 
 - name: Prepare IBI report collection
@@ -253,8 +253,7 @@
   connection: local
   gather_facts: false
   vars:
-    ibi_report_upload_result: "{{ hostvars['bastion'].report_portal_result | default({}) }}"
-    ibi_report_request_id_pattern: '(?im)^Request:[ \t]*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[ \t]*\r?$'
+    ibi_report_upload_result: "{{ hostvars['bastion'].report_portal_upload | default({}) }}"
   tasks:
     - name: Create a private directory for retained upload diagnostics
       ansible.builtin.tempfile:
@@ -288,20 +287,16 @@
       diff: false
       no_log: true
 
-    - name: Record upload timing and request IDs without publishing raw output
+    - name: Record uploader status and timing without publishing raw output
       ansible.builtin.set_fact:
         ibi_report_summary: >-
           {{ ibi_report_summary | combine({'uploader': {
             'result_available': ibi_report_upload_result | length > 0,
             'skipped': ibi_report_upload_result.skipped | default(false),
             'command_rc': ibi_report_upload_result.rc | default(none),
-            'command_rc_note': 'The shared uploader masks failures; this is not the DataRouter exit code.',
             'elapsed': ibi_report_upload_result.delta | default(none),
             'start': ibi_report_upload_result.start | default(none),
             'end': ibi_report_upload_result.end | default(none),
-            'request_ids': ((ibi_report_upload_result.stdout | default('')) ~ '\n' ~
-                            (ibi_report_upload_result.stderr | default(''))) |
-                           regex_findall(ibi_report_request_id_pattern) | unique | list,
             'private_result_file': (ibi_report_diagnostic_dir.path ~ '/upload-result.json')
               if (ibi_report_diagnostic_copy is succeeded and ibi_report_diagnostic_copy is not skipped
                   and not (ibi_report_diagnostic_copy.unreachable | default(false))) else none

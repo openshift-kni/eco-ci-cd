@@ -117,7 +117,7 @@ class UploadReportPlaybookContractTest(unittest.TestCase):
         upload = tasks["Upload reports to Report Portal"]
         self.assertNotIn("changed_when", upload)
         self.assertEqual(upload["failed_when"], "report_portal_upload.rc != 0")
-        self.assertNotIn("no_log", upload)
+        self.assertIs(upload.get("no_log"), True)
         shell = upload["ansible.builtin.shell"]
         self.assertEqual(shell["cmd"], "{{ report_portal_upload_command }}")
         self.assertIn("chdir", shell)
@@ -241,7 +241,7 @@ class UploadReportPlaybookContractTest(unittest.TestCase):
         text = PLAYBOOK.read_text(encoding="utf-8")
         self.assertRegex(
             text,
-            r"report_portal_uploader_image: quay\.io/rh-ee-klaskosk/"
+            r"report_portal_uploader_image: quay\.io/telcov10n-ci/"
             r"report-portal-uploader@sha256:[0-9a-f]{64}",
         )
         self.assertIn("report_portal_uploader_tag:", text)

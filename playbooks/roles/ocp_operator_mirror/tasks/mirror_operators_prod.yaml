@@ -243,31 +243,50 @@
     dest: "$XDG_RUNTIME_DIR/containers/auth.json"
     mode: "0644"
 
-- name: Run oc-mirror to push operators to internal registry # noqa: command-instead-of-shell
-  args:
-    chdir: /tmp
-  register: oc_mirror
-  changed_when: true
-  retries: 3
-  delay: 30
-  until: oc_mirror.rc == 0
-  ansible.builtin.shell: >-
-    env -u REGISTRY_AUTH_FILE oc-mirror
-    --authfile "{{ ocp_operator_mirror_pull_secret_path }}"
-    -c "{{ ocp_operator_mirror_image_set_configuration_path }}"
-    --workspace file:///{{ ocp_operator_mirror_workspace_path }}
-    docker://{{ ocp_operator_mirror_registry_url }}/{{ ocp_operator_mirror_folder }}
-    --ignore-release-signature {{ oc_mirror_signature_flag }} --v2
+# async returns as soon as oc-mirror is started, then checks it in short SSH
+# sessions. The log stays on the bastion until oc-mirror exits, then slurp
+# reads it and debug prints it. 5400s is the cap for one attempt.
+- name: Run oc-mirror and publish its log
+  block:
+    - name: Run oc-mirror to push operators to internal registry # noqa: command-instead-of-shell
+      args:
+        chdir: /tmp
+      vars:
+        ansible_ssh_use_tty: false
+      register: oc_mirror
+      changed_when: true
+      async: 5400
+      poll: 30
+      retries: 3
+      delay: 30
+      until: oc_mirror.rc | default(1) == 0
+      ansible.builtin.shell: |
+        set -eu
+        log=/tmp/oc-mirror-run.log
+        set +e
+        env -u REGISTRY_AUTH_FILE oc-mirror \
+          --authfile "{{ ocp_operator_mirror_pull_secret_path }}" \
+          -c "{{ ocp_operator_mirror_image_set_configuration_path }}" \
+          --workspace file:///{{ ocp_operator_mirror_workspace_path }} \
+          docker://{{ ocp_operator_mirror_registry_url }}/{{ ocp_operator_mirror_folder }} \
+          --ignore-release-signature {{ oc_mirror_signature_flag }} --v2 \
+          >"$log" 2>&1
+        exit $?
+  always:
+    - name: Read the oc-mirror log from the bastion
+      ansible.builtin.slurp:
+        src: /tmp/oc-mirror-run.log
+      register: oc_mirror_log
+
+    - name: Show oc-mirror result
+      ansible.builtin.debug:
+        msg: "{{ oc_mirror_log.content | b64decode }}"
 
 - name: Remove authfile workaround oc-mirror v2 authfile issue
   no_log: true
   ansible.builtin.file:
     path: "$XDG_RUNTIME_DIR/containers/auth.json"
     state: absent
-
-- name: Show oc-mirror result
-  ansible.builtin.debug:
-    var: oc_mirror.stdout
 
 - name: Find CatalogSource (cs*) and ImageDigestMirrorSet (idms*) manifests
   register: mirror_manifests
@@ -350,12 +369,12 @@
 - name: Accumulate lockdown metadata from production catalogs (spoke lockdown generation mode)
   when:
     - ocp_operator_mirror_generate_lockdown | default(false) | bool
-    - oc_mirror is defined
-    - oc_mirror.stdout is defined
+    - oc_mirror_log is defined
+    - oc_mirror_log.content is defined
   ansible.builtin.include_role:
     name: lockdowns
     tasks_from: spoke/accumulate-metadata-prod.yml
   vars:
-    lockdown_oc_mirror_output: "{{ oc_mirror.stdout }}"
+    lockdown_oc_mirror_output: "{{ oc_mirror_log.content | b64decode }}"
     lockdown_operators_list: "{{ ocp_operator_mirror_operators_prod }}"
     lockdown_catalog_version: "{{ catalog_version }}"

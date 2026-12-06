@@ -280,16 +280,29 @@
 
 - name: Extract manifest paths
   ansible.builtin.set_fact:
-    manifest_paths: "{{ mirror_manifests.files | map(attribute='path') | list }}"
+    cs_manifests: "{{ mirror_manifests.files | map(attribute='path') | select('search', 'cs-.*\\.yaml$') | list }}"
+    idms_manifests: "{{ mirror_manifests.files | map(attribute='path') | select('search', 'idms-.*\\.yaml$') | list }}"
 
-- name: Apply CatalogSources manifests
-  loop: "{{ manifest_paths }}"
+- name: Apply ImageDigestMirrorSet manifests
+  when: cv.resources[0].status.desired.version is version('4.14', '>=')
+  loop: "{{ idms_manifests }}"
   loop_control:
-    loop_var: manifest_item
+    loop_var: idms_manifest
   kubernetes.core.k8s:
     kubeconfig: "{{ ocp_operator_mirror_kubeconfig }}"
     state: present
-    src: "{{ manifest_item }}"
+    src: "{{ idms_manifest }}"
+  notify:
+    - Cleanup ocp_operator_mirror artifacts
+
+- name: Apply CatalogSources manifests
+  loop: "{{ cs_manifests }}"
+  loop_control:
+    loop_var: cs_manifest
+  kubernetes.core.k8s:
+    kubeconfig: "{{ ocp_operator_mirror_kubeconfig }}"
+    state: present
+    src: "{{ cs_manifest }}"
   notify:
     - Cleanup ocp_operator_mirror artifacts
 
@@ -301,7 +314,7 @@
     - name: Read CatalogSource manifests to extract digest-based image refs
       ansible.builtin.slurp:
         src: "{{ cs_file }}"
-      loop: "{{ manifest_paths | select('search', 'cs-.*\\.yaml$') | list }}"
+      loop: "{{ cs_manifests }}"
       loop_control:
         loop_var: cs_file
       register: _retag_cs_manifests

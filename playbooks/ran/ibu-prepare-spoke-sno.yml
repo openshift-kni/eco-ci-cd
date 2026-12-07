@@ -94,7 +94,7 @@
         - _cv.resources | default([]) | length == 1
       retries: 2
       delay: 60
-      timeout: 120
+      timeout: 600
 
     - name: Set release image facts
       ansible.builtin.set_fact:

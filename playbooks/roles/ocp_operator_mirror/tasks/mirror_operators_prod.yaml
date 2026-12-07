@@ -103,24 +103,41 @@
       certified-operators: "registry.redhat.io/redhat/certified-operator-index:v{{ certified_catalog_version | default(catalog_version) }}"
       community-operators: "registry.redhat.io/redhat/community-operator-index:v{{ community_catalog_version | default(catalog_version) }}"
 
+- name: Check whether any operator comes from the Red Hat production catalog
+  changed_when: false
+  ansible.builtin.set_fact:
+    prod_redhat_catalog_in_use: >-
+      {{
+        (ocp_operator_mirror_operators_prod
+        | selectattr('catalog', 'equalto', ocp_operator_mirror_prod_redhat_catalog_name)
+        | list | length) > 0
+      }}
+
 - name: Remove production catalog JSON file
   ansible.builtin.file:
     path: "{{ ocp_operator_mirror_prod_catalog_json_path }}"
     state: absent
 
-- name: Ensure production catalog image is removed
-  containers.podman.podman_image:
-    name: "{{ ocp_operator_mirror_prod_catalog_image_name }}:v{{ production_catalog_version | default(catalog_version) }}"
-    state: absent
+# The Red Hat index is only pulled/rendered to look up default channels for
+# redhat-operators entries. Skip it entirely when the operator list has none,
+# so a certified- or community-only run never touches redhat-operator-index.
+- name: Resolve default channels from the Red Hat production catalog
+  when: prod_redhat_catalog_in_use | bool
+  block:
+    - name: Ensure production catalog image is removed
+      containers.podman.podman_image:
+        name: "{{ ocp_operator_mirror_prod_catalog_image_name }}:v{{ production_catalog_version | default(catalog_version) }}"
+        state: absent
 
-- name: Render production catalog index straight to file
-  changed_when: true
-  ansible.builtin.shell: >-
-    podman run --authfile=/tmp/auth.json --rm
-    "{{ ocp_operator_mirror_prod_catalog_image_name }}:v{{ production_catalog_version | default(catalog_version) }}"
-    render /configs > "{{ ocp_operator_mirror_prod_catalog_json_path }}"
+    - name: Render production catalog index straight to file
+      changed_when: true
+      ansible.builtin.shell: >-
+        podman run --authfile=/tmp/auth.json --rm
+        "{{ ocp_operator_mirror_prod_catalog_image_name }}:v{{ production_catalog_version | default(catalog_version) }}"
+        render /configs > "{{ ocp_operator_mirror_prod_catalog_json_path }}"
 
 - name: Set default channel for production operators
+  when: prod_redhat_catalog_in_use | bool
   ansible.builtin.include_tasks: set_default_channel.yaml
   loop: "{{ ocp_operator_mirror_operators_prod }}"
   loop_control:

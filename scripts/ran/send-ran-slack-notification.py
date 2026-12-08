@@ -72,6 +72,12 @@ def construct_message(args):
         section += f"\nSent to Report Portal: {args.reportportal_url_ibu}"
         sections.append(section)
 
+    # IBI section
+    if args.reportportal_url_ibi:
+        section = "\n*IBI*\n____________"
+        section += f"\nSent to Report Portal: {args.reportportal_url_ibi}"
+        sections.append(section)
+
     # O-RAN section
     if args.reportportal_url_oran:
         section = "\n*O-RAN*\n____________"
@@ -132,6 +138,7 @@ def parse_arguments():
     parser.add_argument("--reportportal-url-sno-day2-worker", required=False,
                         help="Report Portal URL for SNO Day2 Worker")
     parser.add_argument("--reportportal-url-ibu", required=False, help="Report Portal URL for IBU")
+    parser.add_argument("--reportportal-url-ibi", required=False, help="Report Portal URL for IBI")
     parser.add_argument("--reportportal-url-oran", required=False, help="Report Portal URL for O-RAN")
     return parser.parse_args()
 

@@ -61,7 +61,7 @@
 # usage:
 # ansible-playbook ./playbooks/deploy-hypershift.yml \
 #   -i ./inventories/ocp-deployment/build-inventory.py \
-#   --extra-vars 'kubeconfig=/path/to/kubeconfig version=4.17 metallb_lb_ip=10.0.0.1'
+#   --extra-vars 'kubeconfig=/path/to/kubeconfig version=4.17'
 ---
 - name: Deploy operators for Hypershift Cluster
   ansible.builtin.import_playbook: deploy-ocp-operators.yml
@@ -113,17 +113,11 @@
     lvm_storage_device_paths:
       - /dev/vdb
   tasks:
-    - name: Ensure required variables are defined
+    - name: Ensure kubeconfig is defined
       ansible.builtin.assert:
         that:
           - kubeconfig is defined
-          - arch is defined
-          - version is defined
-          - lvm_storage_device_class is defined
-          - storage_class_name is defined
-          - lvm_storage_device_paths is defined
-          - metallb_lb_ip is defined
-        fail_msg: "One or more required variables are not defined. Please check your inventory"
+        fail_msg: "Missing kubeconfig path"
 
     - name: Create MultiClusterEngine custom resource
       kubernetes.core.k8s:
@@ -295,38 +289,3 @@
           | list | length > 0
       retries: 30
       delay: 10
-
-    - name: Create MetalLB IPAddressPool for hosted cluster router
-      kubernetes.core.k8s:
-        state: present
-        apply: true
-        definition:
-          apiVersion: metallb.io/v1beta1
-          kind: IPAddressPool
-          metadata:
-            name: "hypershift-pool"
-            namespace: metallb-system
-          spec:
-            addresses:
-              - "{{ metallb_lb_ip }}/32"
-
-    - name: Create MetalLB L2Advertisement for hosted cluster router
-      kubernetes.core.k8s:
-        state: present
-        apply: true
-        definition:
-          apiVersion: metallb.io/v1beta1
-          kind: L2Advertisement
-          metadata:
-            name: "hypershift-l2adv"
-            namespace: metallb-system
-          spec:
-            ipAddressPools:
-              - "hypershift-pool"
-
-    - name: Ensure hosted cluster router IP is reachable
-      ansible.builtin.wait_for:
-        host: "{{ metallb_lb_ip }}"
-        port: 443
-        state: started
-        timeout: 300

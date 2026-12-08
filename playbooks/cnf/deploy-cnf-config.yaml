@@ -96,7 +96,10 @@
         kind: Network
         name: cluster
       register: update_progress
-      until: update_progress.resources[0].status.conditions[3].status | bool is true
+      until: >-
+        (update_progress.resources[0].status.conditions | default([])
+         | selectattr('type', 'equalto', 'Progressing')
+         | map(attribute='status') | list | first | default('False')) == 'True'
       retries: 30
       delay: 10
       ignore_errors: true
@@ -117,7 +120,18 @@
         kind: Network
         name: cluster
       register: update_complete
-      until: update_complete.resources[0].status.conditions[3].status | bool is false
+      until: >-
+        (update_complete.resources[0].status.conditions | default([])
+         | selectattr('type', 'equalto', 'Progressing')
+         | map(attribute='status') | list | first | default('Unknown')) == 'False'
+        and
+        (update_complete.resources[0].status.conditions | default([])
+         | selectattr('type', 'equalto', 'Degraded')
+         | map(attribute='status') | list | first | default('Unknown')) == 'False'
+        and
+        (update_complete.resources[0].status.conditions | default([])
+         | selectattr('type', 'equalto', 'Available')
+         | map(attribute='status') | list | first | default('Unknown')) == 'True'
       retries: 60
       delay: 20
       ignore_errors: true

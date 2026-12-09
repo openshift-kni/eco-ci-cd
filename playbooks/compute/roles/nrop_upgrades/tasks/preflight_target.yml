@@ -1,0 +1,12 @@
+---
+- name: Resolve the accepted target release
+  ansible.builtin.include_role:
+    name: ocp_upgrade
+    tasks_from: resolve_target.yml
+  vars:
+    ocp_resolve_target_minor: "{{ nrop_stable_target_minor }}"
+
+- name: Remember the target release for this hop
+  ansible.builtin.set_fact:
+    nrop_preflight_target_images: >-
+      {{ nrop_preflight_target_images | combine({nrop_stable_target_minor: ocp_resolved_target_image}) }}

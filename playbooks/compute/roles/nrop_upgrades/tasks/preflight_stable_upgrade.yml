@@ -35,20 +35,20 @@
       and its latest history state is {{ nrop_stable_cv.resources[0].status.history[0].state | default('unknown') }}.
   when: nrop_explicit_cluster_image | default('') | length == 0
 
-- name: Check that every latest stable target release is available
-  ansible.builtin.include_role:
-    name: ocp_upgrade
-    tasks_from: resolve_stable.yml
-  vars:
-    ocp_stable_minor: "{{ nrop_stable_target_minor }}"
+- name: Initialize the preflight target plan
+  ansible.builtin.set_fact:
+    nrop_preflight_target_images: {}
+
+- name: Resolve each automatic target before changing the cluster
+  ansible.builtin.include_tasks: preflight_target.yml
   loop: "{{ ocp_upgrade_hops }}"
   loop_control:
     loop_var: nrop_stable_target_minor
   when: ocp_hop_images[nrop_stable_target_minor] | default('') | length == 0
 
-- name: Show the stable release plan
+- name: Show the accepted release plan
   ansible.builtin.debug:
     msg: >-
       {{ upgrade_type }}: OCP {{ nrop_stable_cv.resources[0].status.desired.version }} ->
-      {{ ocp_hop_images[target_ocp_version] | default('', true) or ocp_latest_stable_version | default('unresolved') }}
+      {{ ocp_hop_images[target_ocp_version] | default('', true) or nrop_preflight_target_images[target_ocp_version] | default('unresolved', true) }}
       via {{ ocp_upgrade_hops | join(', ') }}; OCP hops use --force.

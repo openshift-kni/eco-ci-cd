@@ -1,0 +1,40 @@
+---
+- name: Look for an accepted stable target
+  ansible.builtin.include_tasks: resolve_stable.yml
+  vars:
+    ocp_stable_minor: "{{ ocp_resolve_target_minor }}"
+    ocp_stable_allow_missing: true
+
+- name: Initialize the accepted target selection
+  ansible.builtin.set_fact:
+    ocp_resolved_target_version: "{{ ocp_latest_stable_version if ocp_stable_versions | length > 0 else '' }}"
+    ocp_resolved_target_image: "{{ ocp_latest_stable_image if ocp_stable_versions | length > 0 else '' }}"
+    ocp_resolved_target_source: "{{ 'stable' if ocp_stable_versions | length > 0 else '' }}"
+
+- name: Look for accepted EC and nightly targets in order
+  ansible.builtin.include_tasks: resolve_target_stream.yml
+  loop:
+    - source: ec
+      stream: "{{ ocp_resolve_target_minor.split('.')[0] }}-dev-preview"
+      pattern: "{{ '^' ~ (ocp_resolve_target_minor | regex_escape) ~ '[.][0-9]+-ec[.][0-9]+$' }}"
+    - source: nightly
+      stream: "{{ ocp_resolve_target_minor }}.0-0.nightly"
+      pattern: >-
+        {{ '^' ~ (ocp_resolve_target_minor | regex_escape) ~
+           '[.]0-0[.]nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}$' }}
+  loop_control:
+    loop_var: ocp_target_stream_config
+    label: "{{ ocp_target_stream_config.source }}"
+  when: ocp_resolved_target_version | length == 0
+
+- name: Require an accepted target release and usable pullspec
+  ansible.builtin.assert:
+    that:
+      - ocp_resolved_target_version | length > 0
+      - ocp_resolved_target_image is match('^[A-Za-z0-9][A-Za-z0-9./:_@+-]*$')
+      - "'/' in ocp_resolved_target_image"
+    fail_msg: "No usable accepted stable, EC or nightly OCP release was found for {{ ocp_resolve_target_minor }}"
+
+- name: Show the accepted target release
+  ansible.builtin.debug:
+    msg: "Selected {{ ocp_resolved_target_version }} ({{ ocp_resolved_target_source }}) for OCP {{ ocp_resolve_target_minor }}"

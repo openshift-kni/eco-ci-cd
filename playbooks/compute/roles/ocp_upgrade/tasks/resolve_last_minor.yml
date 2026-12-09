@@ -16,7 +16,7 @@
       {{ ocp_boundary_stream.json.tags | default([])
          | selectattr('name', 'defined') | selectattr('phase', 'defined')
          | selectattr('phase', 'equalto', 'Accepted')
-         | selectattr('name', 'match', '^' ~ (ocp_boundary_major | string | regex_escape) ~ '[.][0-9]+[.][0-9]+$')
+         | selectattr('name', 'match', '^' ~ (ocp_boundary_major | string | regex_escape) ~ '[.][0-9]+[.][0-9]+(-rc[.][0-9]+)?$')
          | map(attribute='name') | list }}
 
 - name: Require an accepted release for this major

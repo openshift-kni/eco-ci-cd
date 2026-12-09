@@ -52,7 +52,7 @@
     cnf_test_dir: /tmp/
     cnftests_git_dest: cnf-features-deploy
     cnf_tests_skip: ""
-    container_registry: "{{ internal_container_registry_name }}/openshift4"
+    container_registry: "{{ internal_container_registry_name }}/openshift{{ ocp_major_version }}"
     features: "sctp"
     role_worker_cnf: "workercnf"
     cluster_disconnected: false

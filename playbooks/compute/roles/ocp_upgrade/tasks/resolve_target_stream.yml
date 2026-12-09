@@ -1,0 +1,49 @@
+---
+- name: Search this stream if no target has been selected
+  when: ocp_resolved_target_version | length == 0
+  block:
+    - name: Query the target release stream
+      ansible.builtin.uri:
+        url: "{{ ocp_stable_stream_base }}/api/v1/releasestream/{{ ocp_target_stream_config.stream }}/tags"
+        return_content: true
+        status_code: [200, 404]
+        timeout: 30
+      register: ocp_target_stream
+      retries: 3
+      delay: 5
+      until: ocp_target_stream.status | default(0) in [200, 404]
+
+    - name: Require target release tags
+      ansible.builtin.assert:
+        that:
+          - ocp_target_stream.json.tags is defined
+          - ocp_target_stream.json.tags is sequence
+          - ocp_target_stream.json.tags is not string
+          - ocp_target_stream.json.tags is not mapping
+        fail_msg: "The {{ ocp_target_stream_config.stream }} stream did not provide release tags for {{ ocp_resolve_target_minor }}"
+      when: ocp_target_stream.status == 200
+
+    - name: Find accepted releases in the target stream
+      ansible.builtin.set_fact:
+        ocp_target_stream_versions: >-
+          {{ (ocp_target_stream.json | default({})).tags | default([])
+             | selectattr('name', 'defined') | selectattr('phase', 'defined')
+             | selectattr('phase', 'equalto', 'Accepted')
+             | selectattr('name', 'match', ocp_target_stream_config.pattern)
+             | map(attribute='name') | list }}
+
+    - name: Order accepted releases in the target stream
+      ansible.builtin.set_fact:
+        ocp_target_stream_versions: >-
+          {{ ocp_target_stream_versions | sort if ocp_target_stream_config.source == 'nightly'
+             else ocp_target_stream_versions | community.general.version_sort }}
+
+    - name: Select the latest accepted release in the target stream
+      ansible.builtin.set_fact:
+        ocp_resolved_target_version: "{{ ocp_target_stream_versions | last }}"
+        ocp_resolved_target_image: >-
+          {{ (ocp_target_stream.json.tags | selectattr('name', 'defined') | selectattr('phase', 'defined')
+              | selectattr('name', 'equalto', ocp_target_stream_versions | last)
+              | selectattr('phase', 'equalto', 'Accepted') | first).pullSpec | default('', true) }}
+        ocp_resolved_target_source: "{{ ocp_target_stream_config.source }}"
+      when: ocp_target_stream_versions | length > 0

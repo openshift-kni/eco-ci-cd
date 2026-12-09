@@ -216,13 +216,13 @@
     ocp_upgrade_hops: ["{{ target_ocp_version }}"]
   when: upgrade_type == 'minor-long'
 
-- name: Require latest stable targets for range
+- name: Require automatic target selection for range intermediate hops
   ansible.builtin.assert:
     that:
       - >-
         ocp_upgrade_hops | intersect(ocp_hop_images.keys() | list)
         | difference([target_ocp_version] if '/' in to_ocp_version else []) | length == 0
-    fail_msg: range uses latest stable intermediate hops; specify the final image in TO_OCP_VERSION
+    fail_msg: range resolves intermediate OCP hops automatically; specify the final image in TO_OCP_VERSION
   when: upgrade_type == 'range'
 
 - name: Assign control-plane hops

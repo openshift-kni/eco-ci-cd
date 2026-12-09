@@ -1,12 +1,22 @@
 ---
+- name: Require the preflight target for the OCP hop
+  ansible.builtin.assert:
+    that:
+      - >-
+        ocp_hop_images[nrop_hop_version] | default('', true) | length > 0 or
+        (nrop_preflight_target_images | default({})).get(nrop_hop_version, '') | length > 0
+    fail_msg: "No preflight OCP target was recorded for {{ nrop_hop_version }}"
+  when: upgrade_type in ['minor-long', 'range']
+
 - name: Upgrade OCP to the selected release
   ansible.builtin.include_role:
     name: ocp_upgrade
   vars:
     ocp_hop_target: "{{ nrop_hop_version }}"
-    ocp_hop_image: "{{ ocp_hop_images[nrop_hop_version] | default('') }}"
-    ocp_hop_use_latest_stable: >-
-      {{ upgrade_type in ['minor-long', 'range'] and (ocp_hop_images[nrop_hop_version] | default('') | length == 0) }}
+    ocp_hop_image: >-
+      {{ ocp_hop_images[nrop_hop_version] | default('', true)
+         or (nrop_preflight_target_images | default({})).get(nrop_hop_version, '') }}
+    ocp_hop_use_latest_stable: false
     ocp_hop_allow_not_recommended: "{{ upgrade_type in ['eus', 'canary'] }}"
     ocp_upgrade_force: true
     ocp_upgrade_pull_secret: "{{ pull_secret_string | default('') | b64decode }}"

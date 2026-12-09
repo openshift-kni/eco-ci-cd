@@ -113,6 +113,12 @@
     lvm_storage_device_paths:
       - /dev/vdb
   tasks:
+    - name: Ensure kubeconfig is defined
+      ansible.builtin.assert:
+        that:
+          - kubeconfig is defined
+        fail_msg: "Missing kubeconfig path"
+
     - name: Create MultiClusterEngine custom resource
       kubernetes.core.k8s:
         state: present

@@ -1,0 +1,1115 @@
+## Disclaimer:
+# This playbook is not officially supported and comes with no guarantees.
+# Use it at your own risk. Ensure you test thoroughly in your environment
+# before deploying to production.
+
+# This Ansible playbook creates a HyperShift hosted cluster on an existing
+# management cluster using the Agent (assisted-service) provider. It provisions
+# all required Kubernetes resources: namespaces, secrets, HostedCluster,
+# InfraEnv, and NodePool, then waits for the cluster to become Ready.
+
+## Overview:
+# This playbook automates the creation of a HyperShift hosted cluster. It includes:
+# - Namespace creation: creates the clusters and clusters-<spoke_cluster_name>
+#     namespaces required by HyperShift and the Agent provider.
+# - Secret creation: creates the pull-secret (in both namespaces) and SSH key
+#     secret consumed by the HostedCluster and InfraEnv resources.
+# - OCP version resolution: uses the ocp_version_facts role to resolve the
+#     release image pull spec from a version string or pull spec.
+# - HostedCluster: creates the HostedCluster CR with Agent platform, OVNKubernetes
+#     networking, and Route-based service publishing for APIServer, OAuthServer,
+#     Konnectivity, Ignition, and OIDC.
+# - InfraEnv: creates the InfraEnv CR so that bare-metal hosts booted with the
+#     discovery image can register as Agent CRs in the hosted control plane namespace.
+# - NodePool: creates the NodePool CR that selects available Agents as worker nodes
+#     for the hosted cluster.
+# - Control plane wait: polls the HostedCluster until EtcdAvailable and
+#     KubeAPIServerAvailable are both True (up to 60 minutes). Full cluster
+#     readiness (Ready:True) requires worker nodes from the NodePool, which
+#     depends on agents registering via the InfraEnv discovery ISO.
+# - Worker VMs: for every selected worker whose inventory vendor is KVM, builds the
+#     VM list with the process_kvm_nodes role (as deploy-ocp-hybrid-multinode.yml
+#     does), destroys any VM with the same name and creates it again on its
+#     vm_host hypervisor with the destroy_vms and create_vms roles, then checks
+#     that sushy-tools exposes it by UUID. The VMs are named
+#     <spoke_cluster_name>_<worker>. Rerunning the playbook therefore recreates,
+#     and wipes, the KVM workers. Non-KVM (bare-metal) workers are left untouched.
+# - Worker provisioning: for the hosts in the inventory `workers` group, creates a
+#     BMC credentials secret and a BareMetalHost per inventory worker host (using
+#     the bmc_address/bmc_user/bmc_password and mac values from the inventory) and
+#     labels it for the InfraEnv, so the assisted service mounts the discovery ISO
+#     and boots the machines, which then register as Agents and join the hosted
+#     cluster.
+# - Worker wait: waits for the workers to register as Agents, for the NodePool to
+#     report all nodes healthy, and wires the inventory worker IPs into the
+#     applications VIP EndpointSlice.
+# - Kubeconfig: fetches the spoke cluster admin kubeconfig from the
+#     <spoke_cluster_name>-admin-kubeconfig secret and saves it to
+#     /tmp/<spoke_cluster_name>-kubeconfig on the bastion.
+
+## Prerequisites:
+# - Ansible 2.10+ installed on the control node.
+# - An OpenShift management cluster with HyperShift and multicluster-engine
+#     operators installed (see deploy-hypershift.yml).
+# - A kubeconfig granting administrative access to the management cluster.
+# - Workers come from the inventory: every host in the `workers` group joins the
+#     hosted cluster (KVM VMs or bare metal), and an empty or missing group only
+#     stands up the hosted control plane. Each worker must define bmc_address,
+#     bmc_user, bmc_password, mac and vendor.
+#     A BareMetalHost is created for every worker. The BMC address is built from
+#     bmc_address according to the inventory vendor:
+#       kvm   -> redfish-virtualmedia+<https|http>://<bmc_address>/redfish/v1/Systems/<uuid>
+#       dell  -> idrac-virtualmedia+https://<bmc_address>/redfish/v1/Systems/System.Embedded.1
+#       hpe   -> ilo5-virtualmedia+https://<bmc_address>/redfish/v1/Systems/1
+#       lenovo/supermicro -> redfish-virtualmedia+https://<bmc_address>/redfish/v1/Systems/1
+#     bmc_address may also be a full Redfish URL, and any host can override the
+#     generated address with the bmc_redfish_address host variable.
+#     The inventory mac is used as the BareMetalHost bootMACAddress.
+#     KVM workers must also define the same fields as in
+#     deploy-ocp-hybrid-multinode.yml, because their VMs are created from them:
+#     role, vm_host (an inventory hypervisor), mac, vm_spec_string and
+#     network_interfaces_string, plus uuid (the libvirt domain UUID, also used to
+#     reach the VM through sushy-tools). vm_spec_string is
+#     {"cpu_cores", "ram_mib", "disk_size_gb", "vm_bridge_interface"} plus an
+#     optional "additional_vm_install_options" passed to virt-install, for example
+#     "--cpu host-passthrough"; cpu_cores can be a number or a virt-install
+#     topology such as "sockets=2,cores=6,threads=2". Set a CPU model there:
+#     without one virt-install uses qemu64, which the discovery ISO cannot boot
+#     on. The sushy-tools emulator must already be running on the hypervisor.
+#     The BareMetalHost gets inspect.metal3.io: disabled and
+#     automatedCleaningMode: disabled, and the inventory hostname is used as the
+#     node hostname.
+#     When network_config_string and mac_interface_map_string are defined, an
+#     NMStateConfig is created per worker and selected by the InfraEnv, so the
+#     discovery ISO comes up with the inventory static network configuration.
+# - The management cluster needs metal3 to act on the BareMetalHosts. If there is
+#     no Provisioning named provisioning-configuration (typical for hubs installed
+#     with the agent-based installer), the playbook creates one with
+#     provisioningNetwork: Disabled and watchAllNamespaces: true, which starts the
+#     metal3 pod. If it exists without watchAllNamespaces, the playbook enables it,
+#     which restarts the metal3 pod, because the BareMetalHosts live in
+#     clusters-<spoke_cluster_name>. The metal3 pods must be able to reach the BMC
+#     addresses and the BMC must be able to download the discovery ISO from the
+#     InfraEnv.
+# - DNS records configured:
+#     api.<spoke_cluster_name>.<base_dns_domain>              -> metallb_lb_ip
+#     api-int.<spoke_cluster_name>.<base_dns_domain>          -> metallb_lb_ip
+#     oauth.<spoke_cluster_name>.<base_dns_domain>            -> metallb_lb_ip
+#     konnectivity.<spoke_cluster_name>.<base_dns_domain>     -> metallb_lb_ip
+#     ignition.<spoke_cluster_name>.<base_dns_domain>         -> metallb_lb_ip
+#     oidc.<spoke_cluster_name>.<base_dns_domain>             -> metallb_lb_ip
+#     *.apps.<spoke_cluster_name>.<base_dns_domain>           -> apps_lb_ip
+#     (ignition is required before workers can boot; oidc is only needed
+#      once external OIDC is configured; api, api-int and *.apps are checked
+#      before workers are added because assisted-service validates them)
+
+## Required variables:
+# - kubeconfig: path to the kubeconfig file of the management cluster
+# - cluster_name: name of the management cluster
+# - spoke_cluster_name: name of the hosted cluster to create
+# - release: OCP release version (e.g. "4.17" or "4.17.9")
+# - pull_secret_string: base64-encoded pull secret (dockerconfigjson format)
+# - metallb_lb_ip: IP address to assign to the hosted cluster router LoadBalancer service
+#     (e.g. "10.6.222.9"). Must be a free IP on the management cluster network.
+# - apps_lb_ip: IP address reserved for the hosted cluster applications ingress VIP
+#     (e.g. "10.6.222.20"). Must be a free IP on the management cluster network, and
+#     different from metallb_lb_ip. DNS *.apps.<spoke_cluster_name>.<base_dns_domain>
+#     must resolve to this address.
+#   Both metallb_lb_ip and apps_lb_ip are expected to be defined in the inventory
+#   (inventories/ocp-deployment/host_vars/bastion) rather than passed on the
+#   command line.
+
+## Optional variables:
+# - arch: CPU architecture for the InfraEnv and release image (default: x86_64)
+# - base_dns_domain: base DNS domain (default: from inventory host_vars/bastion)
+# - release_age_max_days: maximum age in days for the release image (default: 10000)
+# - hypershift_bmc_disable_cert_verification: disable TLS verification when the
+#     BareMetalHost talks to the BMC (default: true, needed for the self-signed
+#     sushy-tools certificate).
+# - workers_register_retries / workers_register_delay: retries and delay (seconds)
+#     used while waiting for the workers to register as Agents (default: 120
+#     retries, 30 seconds delay).
+# - workers_wait_retries / workers_wait_delay: retries and delay (seconds) used
+#     while waiting for the NodePool to report all worker nodes healthy
+#     (default: 120 retries, 30 seconds delay).
+# - wire_apps_vip_endpoints: program the inventory worker IPs as the backends of
+#     the applications VIP EndpointSlice (default: true when workers are requested).
+
+## Applications VIP:
+# The hosted cluster ingress uses HostNetwork publishing, so the guest router binds
+# ports 80/443 on every worker node and there is no LoadBalancer service inside the
+# hosted cluster. This playbook reserves apps_lb_ip in MetalLB and creates a
+# selectorless LoadBalancer service (hosted-apps) that fronts the worker nodes
+# through an EndpointSlice built from the inventory worker IPs (ansible_host).
+# The EndpointSlice is only programmed when the inventory has workers.
+
+## Example usage:
+# ansible-playbook ./playbooks/hypershift_create_cluster.yml \
+#   -i ./inventories/ocp-deployment/build-inventory.py \
+#   -e "kubeconfig=/path/to/kubeconfig" \
+#   -e "cluster_name=hub-cluster" \
+#   -e "spoke_cluster_name=my-hosted-cluster" \
+#   -e "release=4.17" \
+#   -e "pull_secret_string=<base64-encoded-pull-secret>"
+#
+# metallb_lb_ip and apps_lb_ip are read from the inventory
+# (inventories/ocp-deployment/host_vars/bastion) and are intentionally not
+# passed with -e.
+# The workers are the hosts of the inventory `workers` group (one file per host in
+# inventories/ocp-deployment/host_vars/, named worker<N>). Add or remove a file to
+# change the number of workers; with no worker files only the hosted control plane
+# is created.
+
+
+- name: Configure Hypershift Cluster
+  hosts: bastion
+  gather_facts: false
+  environment:
+    K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
+  vars:
+    spoke_kubeconfig_folder: "/home/telcov10n/project/generated/{{ spoke_cluster_name }}/auth"
+
+  tasks:
+    - name: Ensure cluster_name is defined
+      ansible.builtin.assert:
+        that:
+          - cluster_name is defined
+        fail_msg: "cluster_name variable must be defined"
+
+    - name: Ensure spoke_cluster_name is defined
+      ansible.builtin.assert:
+        that:
+          - spoke_cluster_name is defined
+        fail_msg: "spoke_cluster_name variable must be defined"
+
+    - name: Take the hosted cluster workers from the inventory
+      # The workers group is the single source of truth: every host in it joins
+      # the hosted cluster, and an empty group only stands up the control plane.
+      ansible.builtin.set_fact:
+        hypershift_worker_nodes: "{{ groups['workers'] | default([]) | sort }}"
+
+    - name: Ensure MetalLB variables are defined
+      ansible.builtin.assert:
+        that:
+          - metallb_lb_ip is defined
+          - apps_lb_ip is defined
+          - metallb_lb_ip is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
+          - apps_lb_ip is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
+          - metallb_lb_ip != apps_lb_ip
+        fail_msg: >-
+          metallb_lb_ip and apps_lb_ip must be defined, valid IPv4 addresses, and
+          must not be the same address
+
+    - name: Create Cluster DNS string
+      ansible.builtin.set_fact:
+        spoke_cluster_dns: "{{ spoke_cluster_name }}.{{ base_dns_domain }}"
+
+    - name: Print cluster DNS string
+      ansible.builtin.debug:
+        msg: "Cluster DNS: {{ spoke_cluster_dns }}"
+
+    - name: Resolve the DNS records the hosted cluster workers will validate
+      # assisted-service refuses to install a worker whose resolver cannot
+      # resolve these names, and the NodePool then waits for it forever.
+      when: hypershift_worker_nodes | length > 0
+      vars:
+        _hypershift_dns_names:
+          - {name: "api.{{ spoke_cluster_dns }}", expected: "{{ metallb_lb_ip }}"}
+          - {name: "api-int.{{ spoke_cluster_dns }}", expected: "{{ metallb_lb_ip }}"}
+          - {name: "ci-dns-check.apps.{{ spoke_cluster_dns }}", expected: "{{ apps_lb_ip }}"}
+      ansible.builtin.command: "getent ahostsv4 {{ item.name }}"
+      register: hypershift_dns_lookup
+      changed_when: false
+      failed_when: false
+      loop: "{{ _hypershift_dns_names }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Ensure the hosted cluster DNS records point at the expected address
+      when: hypershift_worker_nodes | length > 0
+      ansible.builtin.assert:
+        that:
+          - >-
+            item.item.expected in
+            (item.stdout_lines | default([]) | map('split') | map('first') | list)
+        fail_msg: >-
+          {{ item.item.name }} must resolve to {{ item.item.expected }} before
+          workers can be added (resolved:
+          {{ item.stdout_lines | default([]) | join('; ') | default('nothing', true) }}).
+          Create api, api-int and *.apps records for
+          {{ spoke_cluster_dns }}.
+      loop: "{{ hypershift_dns_lookup.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    - name: Set SSH public key for Hypershift cluster
+      ansible.builtin.set_fact:
+        hypershift_ssh_public_key: "{{ ssh_public_key }}"
+
+    - name: Set pull secret for Hypershift cluster
+      ansible.builtin.set_fact:
+        hypershift_pull_secret: "{{ pull_secret_string }}"
+      no_log: true
+
+    - name: Set OCP version facts
+      ansible.builtin.import_role:
+        name: ocp_version_facts
+      vars:
+        ocp_version_facts_release: "{{ release }}"
+        ocp_version_release_age_max_days: "{{ release_age_max_days | default(10000) | int }}"
+        ocp_version_facts_arch: "{{ arch | default('x86_64') }}"
+
+    - name: Create MetalLB IPAddressPool for hosted cluster router
+      kubernetes.core.k8s:
+        state: present
+        apply: true
+        definition:
+          apiVersion: metallb.io/v1beta1
+          kind: IPAddressPool
+          metadata:
+            name: "hypershift-pool"
+            namespace: metallb-system
+          spec:
+            addresses:
+              - "{{ metallb_lb_ip }}/32"
+
+    - name: Create MetalLB IPAddressPool for hosted cluster applications VIP
+      kubernetes.core.k8s:
+        state: present
+        apply: true
+        definition:
+          apiVersion: metallb.io/v1beta1
+          kind: IPAddressPool
+          metadata:
+            name: "hypershift-apps-pool"
+            namespace: metallb-system
+          spec:
+            # autoAssign is disabled so that only the hosted-apps service, which
+            # selects this pool explicitly, can consume the applications VIP.
+            autoAssign: false
+            addresses:
+              - "{{ apps_lb_ip }}/32"
+
+    - name: Create MetalLB L2Advertisement for hosted cluster pools
+      kubernetes.core.k8s:
+        state: present
+        apply: true
+        definition:
+          apiVersion: metallb.io/v1beta1
+          kind: L2Advertisement
+          metadata:
+            name: "hypershift-l2adv"
+            namespace: metallb-system
+          spec:
+            ipAddressPools:
+              - "hypershift-pool"
+              - "hypershift-apps-pool"
+
+    - name: Create Cluster Namespace
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ item }}"
+      loop:
+        - "clusters"
+        - "clusters-{{ spoke_cluster_name }}"
+
+    - name: Create Hypershift Cluster pull string secret
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ spoke_cluster_name }}-pull-secret"
+            namespace: "{{ item }}"
+          type: kubernetes.io/dockerconfigjson
+          data:
+            .dockerconfigjson: "{{ hypershift_pull_secret }}"
+      loop:
+        - clusters
+        - "clusters-{{ spoke_cluster_name }}"
+      no_log: true
+
+    - name: Create Hypershift Cluster SSH key secret
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ spoke_cluster_name }}-ssh-key"
+            namespace: clusters
+          type: Opaque
+          stringData:
+            id_rsa.pub: "{{ hypershift_ssh_public_key }}"
+
+
+    - name: Create Hypershift Cluster
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: hypershift.openshift.io/v1beta1
+          kind: HostedCluster
+          metadata:
+            name: "{{ spoke_cluster_name }}"
+            namespace: "clusters"
+          spec:
+            release:
+              image: "{{ ocp_version_facts_pull_spec }}"
+            pullSecret:
+              name: "{{ spoke_cluster_name }}-pull-secret"
+            sshKey:
+              name: "{{ spoke_cluster_name }}-ssh-key"
+            dns:
+              # HyperShift builds the cluster domain as <name>.<baseDomain>, so
+              # this must be the parent domain, not spoke_cluster_dns, otherwise
+              # the name is doubled (kni.kni.<domain>) and ingress/assisted
+              # validations use names that do not exist. The field is immutable.
+              baseDomain: "{{ base_dns_domain }}"
+            fips: false
+            controllerAvailabilityPolicy: SingleReplica
+            infrastructureAvailabilityPolicy: SingleReplica
+            networking:
+              networkType: OVNKubernetes
+              clusterNetwork:
+                - cidr: 10.132.0.0/14
+              serviceNetwork:
+                - cidr: 172.31.0.0/16
+            platform:
+              type: Agent
+              agent:
+                agentNamespace: "clusters-{{ spoke_cluster_name }}"
+            services:
+              - service: APIServer
+                servicePublishingStrategy:
+                  type: Route
+                  route:
+                    hostname: "api.{{ spoke_cluster_dns }}"
+              - service: OAuthServer
+                servicePublishingStrategy:
+                  type: Route
+                  route:
+                    hostname: "oauth.{{ spoke_cluster_dns }}"
+              - service: Konnectivity
+                servicePublishingStrategy:
+                  type: Route
+                  route:
+                    hostname: "konnectivity.{{ spoke_cluster_dns }}"
+              - service: Ignition
+                servicePublishingStrategy:
+                  type: Route
+                  route:
+                    hostname: "ignition.{{ spoke_cluster_dns }}"
+              - service: OIDC
+                servicePublishingStrategy:
+                  type: Route
+                  route:
+                    hostname: "oidc.{{ spoke_cluster_dns }}"
+
+    - name: Allow external ingress to the hosted cluster private router
+      # HyperShift creates a "same-namespace" NetworkPolicy in the hosted control
+      # plane namespace that selects every pod and only allows same-namespace
+      # ingress. It also creates an allow-all-on-port policy for the kube-apiserver
+      # ("kas"), but none for the private router, which serves the APIServer,
+      # OAuthServer, Konnectivity and Ignition Routes that are published externally
+      # through the MetalLB LoadBalancer service. Without this rule the routes are
+      # unreachable from outside the namespace (the API VIP answers ARP but drops
+      # the connection), so add the equivalent allow rule for the router.
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: allow-private-router-ingress
+            namespace: "clusters-{{ spoke_cluster_name }}"
+          spec:
+            podSelector:
+              matchLabels:
+                app: private-router
+            ingress:
+              - ports:
+                  - protocol: TCP
+                    port: 8443
+            policyTypes:
+              - Ingress
+
+    - name: Ensure the inventory workers define the BMH details
+      ansible.builtin.assert:
+        that:
+          - hostvars[item].bmc_address is defined
+          - hostvars[item].bmc_user is defined
+          - hostvars[item].bmc_password is defined
+          - hostvars[item].mac is defined
+          - hostvars[item].vendor is defined
+          - >-
+            hostvars[item].vendor | lower != 'kvm'
+            or hostvars[item].uuid is defined
+            or hostvars[item].bmc_redfish_address is defined
+          - >-
+            hostvars[item].bmc_address is
+               match('^(redfish|idrac|ilo|https?)')
+            or hostvars[item].vendor | lower in
+               ['kvm', 'dell', 'hpe', 'lenovo', 'supermicro']
+        fail_msg: >-
+          worker {{ item }} must define bmc_address, bmc_user, bmc_password,
+          mac and vendor in the inventory. KVM workers must also define
+          uuid, the libvirt domain UUID exposed by sushy-tools. Supported
+          vendors with a bare BMC address are kvm, dell, hpe, lenovo and
+          supermicro; for any other vendor bmc_address must be a full
+          Redfish URL (or set the per-host bmc_redfish_address override)
+      loop: "{{ hypershift_worker_nodes }}"
+
+    - name: Collect the NTP sources of the selected workers
+      # Without an NTP source the discovery ISO falls back to public servers that
+      # are unreachable in the lab and the ntp-synced validation fails.
+      when: hypershift_worker_nodes | length > 0
+      ansible.builtin.set_fact:
+        hypershift_ntp_sources: >-
+          {{ hypershift_worker_nodes | map('extract', hostvars)
+             | selectattr('ntp_server', 'defined')
+             | map(attribute='ntp_server') | unique | list }}
+
+    - name: Create NMStateConfig static network configuration for the workers
+      # The InfraEnv has no inline static network field; per-host nmstate
+      # configuration is supplied through NMStateConfig resources selected by
+      # InfraEnv.spec.nmStateConfigLabelSelector.
+      when:
+        - hypershift_worker_nodes | length > 0
+        - hostvars[item].network_config_string is defined
+        - hostvars[item].mac_interface_map_string is defined
+      vars:
+        _hypershift_worker_mac_map_query: >-
+          [].{name: logical_nic_name, macAddress: mac_address}
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: agent-install.openshift.io/v1beta1
+          kind: NMStateConfig
+          metadata:
+            name: "{{ item }}"
+            namespace: "clusters-{{ spoke_cluster_name }}"
+            labels:
+              agent-install.openshift.io/nmstate-infraenv: "{{ spoke_cluster_name }}"
+          spec:
+            config: "{{ (hostvars[item].network_config_string | from_yaml).raw }}"
+            interfaces: >-
+              {{ hostvars[item].mac_interface_map_string | from_yaml
+                 | json_query(_hypershift_worker_mac_map_query) }}
+      loop: "{{ hypershift_worker_nodes }}"
+
+    - name: Create Hypershift InfraEnv
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: agent-install.openshift.io/v1beta1
+          kind: InfraEnv
+          metadata:
+            name: "{{ spoke_cluster_name }}"
+            namespace: "clusters-{{ spoke_cluster_name }}"
+          spec:
+            cpuArchitecture: "{{ arch | default('x86_64') }}"
+            pullSecretRef:
+              name: "{{ spoke_cluster_name }}-pull-secret"
+            sshAuthorizedKey: "{{ hypershift_ssh_public_key }}"
+            additionalNTPSources: "{{ hypershift_ntp_sources | default([]) }}"
+            nmStateConfigLabelSelector:
+              matchLabels:
+                agent-install.openshift.io/nmstate-infraenv: "{{ spoke_cluster_name }}"
+      no_log: true
+
+    - name: Build the BMC address used in the worker BareMetalHosts
+      when: hypershift_worker_nodes | length > 0
+      vars:
+        _hypershift_worker_vendor: "{{ hostvars[item].vendor | lower }}"
+        _hypershift_worker_bmc_raw: "{{ hostvars[item].bmc_address }}"
+        _hypershift_worker_kvm_system_id: "{{ hostvars[item].uuid | default('') }}"
+        _hypershift_worker_bmc_scheme: >-
+          {{ 'https' if (secure | default(true) | bool) else 'http' }}
+        _hypershift_worker_bmc_url: >-
+          {{ hostvars[item].bmc_redfish_address
+             if hostvars[item].bmc_redfish_address is defined
+             else _hypershift_worker_bmc_raw
+                  if _hypershift_worker_bmc_raw is
+                     match('^(redfish|idrac|ilo|https?)')
+             else 'redfish-virtualmedia+' ~ _hypershift_worker_bmc_scheme
+                  ~ '://' ~ _hypershift_worker_bmc_raw
+                  ~ '/redfish/v1/Systems/' ~ _hypershift_worker_kvm_system_id
+                  if _hypershift_worker_vendor == 'kvm'
+             else 'idrac-virtualmedia+https://' ~ _hypershift_worker_bmc_raw
+                  ~ '/redfish/v1/Systems/System.Embedded.1'
+                  if _hypershift_worker_vendor == 'dell'
+             else 'ilo5-virtualmedia+https://' ~ _hypershift_worker_bmc_raw
+                  ~ '/redfish/v1/Systems/1'
+                  if _hypershift_worker_vendor == 'hpe'
+             else 'redfish-virtualmedia+https://' ~ _hypershift_worker_bmc_raw
+                  ~ '/redfish/v1/Systems/1' }}
+      ansible.builtin.set_fact:
+        hypershift_worker_bmc_urls: >-
+          {{ hypershift_worker_bmc_urls | default({})
+             | combine({item: _hypershift_worker_bmc_url}) }}
+      loop: "{{ hypershift_worker_nodes }}"
+
+    - name: Show the workers selected for the hosted cluster
+      when: hypershift_worker_nodes | length > 0
+      ansible.builtin.debug:
+        msg: >-
+          Selected workers: {{ hypershift_worker_nodes | join(', ') }} with BMC
+          addresses: {{ hypershift_worker_bmc_urls }}
+
+- name: Render the KVM workers variables
+  # Same approach as deploy-ocp-hybrid-multinode.yml: render the VM spec of every
+  # KVM worker and let process_kvm_nodes build kvm_nodes for each hypervisor.
+  hosts: workers
+  gather_facts: false
+  tasks:
+    - name: Ensure the KVM worker defines what process_kvm_nodes needs
+      ansible.builtin.assert:
+        that:
+          - role is defined
+          - vm_host is defined
+          - vm_spec_string is defined
+          - network_interfaces_string is defined
+          - uuid is defined
+        fail_msg: >-
+          KVM worker {{ inventory_hostname }} must define role, vm_host, mac,
+          uuid, vm_spec_string and network_interfaces_string in the inventory
+      when: vendor | lower == 'kvm'
+
+    - name: Render VM spec from YAML string
+      ansible.builtin.set_fact:
+        vm_spec: "{{ vm_spec_string | from_yaml }}"
+        network_interfaces: "{{ network_interfaces_string | from_yaml }}"
+      when: vendor | lower == 'kvm'
+
+    - name: Process KVM nodes to set facts
+      ansible.builtin.import_role:
+        name: redhatci.ocp.process_kvm_nodes
+      vars:
+        # The VMs are named after the hosted cluster, not the management
+        # cluster (cluster_name), and only the selected workers are processed.
+        vm_node_prefix: "{{ spoke_cluster_name }}_"
+        nodes_to_process: "{{ hostvars['bastion'].hypershift_worker_nodes }}"
+
+- name: Create the KVM worker VMs
+  hosts: vm_hosts
+  gather_facts: false
+  tasks:
+    - name: Skip hypervisors that do not host any worker VM
+      ansible.builtin.meta: end_host
+      when: kvm_nodes | default([]) | length == 0
+
+    - name: Gather facts of the hypervisor
+      ansible.builtin.gather_facts:
+
+    - name: Destroy pre-installed VMs
+      # network_name is set explicitly: the roles derive it from cluster_name,
+      # which here is the management cluster name (passed with -e and impossible
+      # to override from role vars), so the hub libvirt network would be
+      # destroyed otherwise.
+      ansible.builtin.import_role:
+        name: redhatci.ocp.destroy_vms
+      vars:
+        network_name: "net-{{ spoke_cluster_name }}-workers"
+        vm_bridge_interface: "dummy"
+        # Prevent deletion of shared network infrastructure
+        DELETE_VM_BRIDGE: false  # noqa: var-naming[pattern]
+
+    - name: Create VMs
+      ansible.builtin.import_role:
+        name: redhatci.ocp.create_vms
+      vars:
+        network_name: "net-{{ spoke_cluster_name }}-workers"
+        vm_bridge_name: "{{ kvm_nodes[0].network_interfaces.keys() | list | first }}"
+        additional_virt_install_options: >-
+          --events on_reboot=restart --install no_install=yes --wait=0
+          --boot hd,cdrom
+
+- name: Check that sushy-tools exposes the KVM worker VMs
+  hosts: workers
+  gather_facts: false
+  tasks:
+    - name: Skip workers that are not KVM VMs
+      ansible.builtin.meta: end_host
+      when: vendor | lower != 'kvm'
+
+    - name: Wait for sushy-tools to expose the VM by UUID
+      block:
+        - name: Query the Redfish system
+          delegate_to: "{{ vm_host }}"
+          ansible.builtin.uri:
+            url: >-
+              {{ 'https' if (secure | default(true) | bool) else 'http' }}://{{
+              bmc_address }}/redfish/v1/Systems/{{ uuid }}
+            method: GET
+            url_username: "{{ bmc_user }}"
+            url_password: "{{ bmc_password }}"
+            force_basic_auth: true
+            validate_certs: false
+            status_code: 200
+          register: hypershift_sushy_check
+          until: hypershift_sushy_check.status | default(0) == 200
+          retries: 12
+          delay: 10
+          no_log: "{{ ansible_verbosity < 3 }}"
+      rescue:
+        - name: Explain why sushy-tools does not expose the VM
+          ansible.builtin.fail:
+            msg: >-
+              sushy-tools did not expose {{ inventory_hostname }} ({{ uuid }})
+              through {{ bmc_address }}. Check that the sushy-tools emulator is
+              running on the hypervisor (see the setup_sushy_tools role in
+              deploy-ocp-hybrid-multinode.yml) and that bmc_user and
+              bmc_password match its htpasswd.
+
+- name: Provision the hosted cluster workers and finish the hosted cluster
+  hosts: bastion
+  gather_facts: false
+  environment:
+    K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
+  vars:
+    spoke_kubeconfig_folder: "/home/telcov10n/project/generated/{{ spoke_cluster_name }}/auth"
+
+  tasks:
+    - name: Read the metal3 Provisioning configuration
+      when: hypershift_worker_nodes | length > 0
+      kubernetes.core.k8s_info:
+        api_version: metal3.io/v1alpha1
+        kind: Provisioning
+        name: provisioning-configuration
+      register: hypershift_provisioning
+      failed_when: false
+
+    - name: Explain that the metal3 Provisioning API could not be read
+      when:
+        - hypershift_worker_nodes | length > 0
+        - hypershift_provisioning.failed | default(false)
+      ansible.builtin.fail:
+        msg: >-
+          Could not read the metal3 Provisioning on the management cluster:
+          {{ hypershift_provisioning.msg | default('unknown error') }}.
+          The provisionings.metal3.io CRD must exist (it is shipped by the
+          cluster-baremetal-operator), and the kubeconfig must be allowed to
+          read it. Remove the hosts from the inventory workers group to skip provisioning workers.
+
+    - name: Create the metal3 Provisioning configuration
+      # Hubs installed with the agent-based installer (for example on platform
+      # None) ship the Provisioning CRD and the cluster-baremetal-operator, but
+      # no Provisioning resource, so metal3 never starts and BareMetalHosts are
+      # ignored. Virtual media is used, so the provisioning network is disabled.
+      when:
+        - hypershift_worker_nodes | length > 0
+        - not (hypershift_provisioning.failed | default(false))
+        - hypershift_provisioning.resources | default([]) | length == 0
+      block:
+        - name: Create the Provisioning resource
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: metal3.io/v1alpha1
+              kind: Provisioning
+              metadata:
+                name: provisioning-configuration
+              spec:
+                provisioningNetwork: Disabled
+                watchAllNamespaces: true
+
+        - name: Wait for the metal3 deployment to become available
+          kubernetes.core.k8s_info:
+            api_version: apps/v1
+            kind: Deployment
+            name: metal3
+            namespace: openshift-machine-api
+          register: hypershift_metal3_created
+          until:
+            - hypershift_metal3_created.resources | length > 0
+            - >-
+              hypershift_metal3_created.resources[0].status.availableReplicas
+              | default(0) >= 1
+          retries: 60
+          delay: 10
+
+    - name: Allow metal3 to watch BareMetalHosts outside openshift-machine-api
+      # BareMetalHosts are created in the hosted control plane namespace, which
+      # metal3 ignores unless watchAllNamespaces is enabled. A Provisioning that
+      # was just created above already has it enabled.
+      when:
+        - hypershift_worker_nodes | length > 0
+        - hypershift_provisioning.resources | default([]) | length > 0
+        - >-
+          not (hypershift_provisioning.resources[0].spec.watchAllNamespaces
+               | default(false))
+      block:
+        - name: Record the current metal3 deployment generation
+          kubernetes.core.k8s_info:
+            api_version: apps/v1
+            kind: Deployment
+            name: metal3
+            namespace: openshift-machine-api
+          register: hypershift_metal3_before
+
+        - name: Enable watchAllNamespaces on the Provisioning resource
+          kubernetes.core.k8s:
+            state: patched
+            api_version: metal3.io/v1alpha1
+            kind: Provisioning
+            name: provisioning-configuration
+            definition:
+              spec:
+                watchAllNamespaces: true
+
+        - name: Wait for the metal3 deployment to roll out the change
+          kubernetes.core.k8s_info:
+            api_version: apps/v1
+            kind: Deployment
+            name: metal3
+            namespace: openshift-machine-api
+          register: hypershift_metal3_after
+          until:
+            - hypershift_metal3_after.resources | length > 0
+            - >-
+              hypershift_metal3_after.resources[0].metadata.generation
+              > hypershift_metal3_before.resources[0].metadata.generation
+            - >-
+              hypershift_metal3_after.resources[0].status.observedGeneration
+              | default(0)
+              >= hypershift_metal3_after.resources[0].metadata.generation
+            - >-
+              hypershift_metal3_after.resources[0].status.updatedReplicas
+              | default(0)
+              == hypershift_metal3_after.resources[0].spec.replicas
+            - >-
+              hypershift_metal3_after.resources[0].status.availableReplicas
+              | default(0)
+              == hypershift_metal3_after.resources[0].spec.replicas
+          retries: 30
+          delay: 10
+
+    - name: Create BMC credentials secrets for the hosted cluster workers
+      when:
+        - hypershift_worker_nodes | length > 0
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ item }}-bmc-secret"
+            namespace: "clusters-{{ spoke_cluster_name }}"
+          type: Opaque
+          stringData:
+            username: "{{ hostvars[item].bmc_user }}"
+            password: "{{ hostvars[item].bmc_password }}"
+      loop: "{{ hypershift_worker_nodes }}"
+      no_log: true
+
+    - name: Create BareMetalHost resources for the hosted cluster workers
+      # The InfraEnv label makes the assisted service attach the discovery ISO
+      # as virtual media and power the host on; inspection is disabled so metal3
+      # does not try to boot its own inspection image first. The BMC endpoint,
+      # credentials and boot MAC all come from the inventory. Once the Agents
+      # register, the NodePool binds them to the hosted cluster.
+      when:
+        - hypershift_worker_nodes | length > 0
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: metal3.io/v1alpha1
+          kind: BareMetalHost
+          metadata:
+            name: "{{ item }}"
+            namespace: "clusters-{{ spoke_cluster_name }}"
+            labels:
+              infraenvs.agent-install.openshift.io: "{{ spoke_cluster_name }}"
+            annotations:
+              inspect.metal3.io: disabled
+              bmac.agent-install.openshift.io/hostname: >-
+                {{ hostvars[item].hostname | default(item) }}
+          spec:
+            automatedCleaningMode: disabled
+            online: true
+            bootMACAddress: "{{ hostvars[item].mac | lower }}"
+            bmc:
+              address: "{{ hypershift_worker_bmc_urls[item] }}"
+              credentialsName: "{{ item }}-bmc-secret"
+              disableCertificateVerification: >-
+                {{ hypershift_bmc_disable_cert_verification
+                   | default(true) | bool }}
+      loop: "{{ hypershift_worker_nodes }}"
+
+    - name: Create Hypershift NodePool
+      kubernetes.core.k8s:
+        state: present
+        resource_definition: |
+          apiVersion: hypershift.openshift.io/v1beta1
+          kind: NodePool
+          metadata:
+            name: {{ spoke_cluster_name }}
+            namespace: clusters
+          spec:
+            clusterName: {{ spoke_cluster_name }}
+            replicas: {{ hypershift_worker_nodes | length }}
+            release:
+              image: {{ ocp_version_facts_pull_spec }}
+            platform:
+              type: Agent
+              agent:
+                agentLabelSelector:
+                  matchLabels: {}
+            management:
+              upgradeType: InPlace
+
+    - name: Ensure Hypershift control plane is available
+      kubernetes.core.k8s_info:
+        api_version: hypershift.openshift.io/v1beta1
+        kind: HostedCluster
+        name: "{{ spoke_cluster_name }}"
+        namespace: "clusters"
+      register: hypershift_cluster_info
+      until: >-
+        hypershift_cluster_info.resources | length > 0 and
+        hypershift_cluster_info.resources[0].status is defined and
+        hypershift_cluster_info.resources[0].status.conditions is defined and
+        hypershift_cluster_info.resources[0].status.conditions |
+          selectattr('type', 'equalto', 'EtcdAvailable') |
+          selectattr('status', 'equalto', 'True') |
+          list | length > 0 and
+        hypershift_cluster_info.resources[0].status.conditions |
+          selectattr('type', 'equalto', 'KubeAPIServerAvailable') |
+          selectattr('status', 'equalto', 'True') |
+          list | length > 0
+      retries: 60
+      delay: 60
+
+    - name: Wait for the hosted cluster control plane router to get its address
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Service
+        name: router
+        namespace: "clusters-{{ spoke_cluster_name }}"
+      register: hosted_cp_router
+      until:
+        - hosted_cp_router.resources | length > 0
+        - >-
+          hosted_cp_router.resources[0].status.loadBalancer.ingress
+          | default([]) | length > 0
+      retries: 60
+      delay: 20
+
+    - name: Create LoadBalancer service for hosted cluster applications ingress
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: "hosted-apps"
+            namespace: "clusters-{{ spoke_cluster_name }}"
+            annotations:
+              # The hosted cluster ingress uses HostNetwork publishing, so the
+              # guest router binds 80/443 on every worker node and there is no
+              # LoadBalancer service inside the hosted cluster. This service is
+              # the applications VIP; its worker backends are added separately
+              # once workers exist.
+              metallb.io/address-pool: "hypershift-apps-pool"
+          spec:
+            type: LoadBalancer
+            externalTrafficPolicy: Cluster
+            ports:
+              - name: http
+                port: 80
+                targetPort: 80
+              - name: https
+                port: 443
+                targetPort: 443
+
+    - name: Wait for the applications VIP to be allocated
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Service
+        name: "hosted-apps"
+        namespace: "clusters-{{ spoke_cluster_name }}"
+      register: hosted_apps_service
+      until:
+        - hosted_apps_service.resources | length > 0
+        - >-
+          hosted_apps_service.resources[0].status.loadBalancer.ingress
+          | default([]) | length > 0
+      retries: 30
+      delay: 10
+
+    - name: Fetch spoke kubeconfig secret
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Secret
+        name: "{{ spoke_cluster_name }}-admin-kubeconfig"
+        namespace: clusters
+      register: spoke_kubeconfig_secret
+      until: spoke_kubeconfig_secret.resources | length > 0
+      retries: 10
+      delay: 30
+
+    - name: Create Directory for spoke kubeconfig
+      ansible.builtin.file:
+        path: "{{ spoke_kubeconfig_folder }}/"
+        state: directory
+        recurse: true
+        mode: "0755"
+
+    - name: Save spoke kubeconfig to file
+      ansible.builtin.copy:
+        content: "{{ spoke_kubeconfig_secret.resources[0].data.kubeconfig | b64decode }}"
+        dest: "{{ spoke_kubeconfig_folder }}/kubeconfig"
+        mode: "0600"
+
+    - name: Verify the hosted cluster API is reachable through the router VIP
+      # MetalLB announces metallb_lb_ip over L2 on the management cluster
+      # segment, so this check must succeed from the bastion. It exercises the
+      # full path: ARP announcement -> OVS/OVN load balancing -> private router
+      # -> kube-apiserver.
+      # A port-only wait_for is not enough; the API VIP can answer ARP and still
+      # drop connections (for example when the private router is blocked by the
+      # hosted control plane NetworkPolicies).
+      block:
+        - name: Wait for the hosted cluster API to answer on the router VIP
+          ansible.builtin.uri:
+            url: "https://{{ metallb_lb_ip }}:443/version"
+            method: GET
+            status_code: 200
+            validate_certs: false
+            return_content: false
+          register: hosted_api_check
+          until: hosted_api_check.status | default(0) == 200
+          retries: 30
+          delay: 10
+          changed_when: false
+      rescue:
+        - name: Explain the hosted cluster API reachability failure
+          ansible.builtin.fail:
+            msg: >-
+              The hosted cluster API did not answer on
+              https://{{ metallb_lb_ip }}:443/version from the bastion.
+              Check that (1) the allow-private-router-ingress NetworkPolicy
+              exists in clusters-{{ spoke_cluster_name }}, (2) the MetalLB
+              L2Advertisement covers hypershift-pool, and (3) the bastion is on
+              the same L2 segment as the management cluster nodes.
+
+    - name: Wait for the hosted cluster workers to register as Agents
+      when: hypershift_worker_nodes | length > 0
+      block:
+        - name: Wait for an approved Agent for every selected worker
+          kubernetes.core.k8s_info:
+            api_version: agent-install.openshift.io/v1beta1
+            kind: Agent
+            namespace: "clusters-{{ spoke_cluster_name }}"
+          register: hypershift_registered_agents
+          until: >-
+            hypershift_worker_nodes | difference(
+              hypershift_registered_agents.resources | default([])
+              | json_query('[?spec.approved].metadata.labels."agent-install.openshift.io/bmh"')
+            ) | length == 0
+          retries: "{{ workers_register_retries | default(120) }}"
+          delay: "{{ workers_register_delay | default(30) }}"
+      rescue:
+        - name: Read the BareMetalHosts to explain the registration failure
+          kubernetes.core.k8s_info:
+            api_version: metal3.io/v1alpha1
+            kind: BareMetalHost
+            namespace: "clusters-{{ spoke_cluster_name }}"
+          register: hypershift_bmh_states
+
+        - name: Explain why the workers did not register as Agents
+          ansible.builtin.fail:
+            msg: >-
+              Not every selected worker registered as an approved Agent.
+              BareMetalHost states:
+              {{ hypershift_bmh_states.resources | default([])
+                 | json_query('[].{name: metadata.name,
+                   state: status.provisioning.state,
+                   error: status.errorMessage}') }}.
+              Check that the metal3 pods can reach the BMC addresses, that the
+              BMC can fetch the discovery ISO from the InfraEnv, and that
+              bootMACAddress matches the NIC of each host.
+
+- name: Wait for hosted cluster workers and wire the applications VIP
+  hosts: bastion
+  gather_facts: false
+  environment:
+    K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
+  tasks:
+    - name: Skip worker verification when no workers were requested
+      ansible.builtin.meta: end_play
+      when: hypershift_worker_nodes | length == 0
+
+    - name: Wait for the NodePool to report all worker nodes healthy
+      block:
+        - name: Wait for the NodePool AllNodesHealthy condition
+          kubernetes.core.k8s_info:
+            api_version: hypershift.openshift.io/v1beta1
+            kind: NodePool
+            name: "{{ spoke_cluster_name }}"
+            namespace: clusters
+          register: hypershift_nodepool_info
+          until:
+            - hypershift_nodepool_info.resources | length > 0
+            - >-
+              (hypershift_nodepool_info.resources[0].status.conditions
+               | default([]))
+              | selectattr('type', 'equalto', 'AllNodesHealthy')
+              | selectattr('status', 'equalto', 'True')
+              | list | length > 0
+          retries: "{{ workers_wait_retries | default(120) }}"
+          delay: "{{ workers_wait_delay | default(30) }}"
+      rescue:
+        - name: Read the Agents to explain why the workers did not join
+          kubernetes.core.k8s_info:
+            api_version: agent-install.openshift.io/v1beta1
+            kind: Agent
+            namespace: "clusters-{{ spoke_cluster_name }}"
+          register: hypershift_agent_states
+
+        - name: Explain why the NodePool is not healthy
+          ansible.builtin.fail:
+            msg: >-
+              The NodePool did not report all nodes healthy. Agent states:
+              {{ hypershift_agent_states.resources | default([])
+                 | json_query('[].{agent: metadata.name,
+                   state: status.debugInfo.state,
+                   info: status.debugInfo.stateInfo}') }}
+
+    - name: Build the applications VIP endpoints from the worker inventory
+      when: wire_apps_vip_endpoints | default(true) | bool
+      ansible.builtin.set_fact:
+        hypershift_apps_endpoints: >-
+          {{ hypershift_apps_endpoints | default([]) + [{
+               'addresses': [hostvars[item].ansible_host],
+               'conditions': {'ready': true}
+             }] }}
+      loop: "{{ hypershift_worker_nodes }}"
+
+    - name: Wire the hosted cluster workers as backends of the applications VIP
+      when: wire_apps_vip_endpoints | default(true) | bool
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: discovery.k8s.io/v1
+          kind: EndpointSlice
+          metadata:
+            name: hosted-apps-workers
+            namespace: "clusters-{{ spoke_cluster_name }}"
+            labels:
+              kubernetes.io/service-name: hosted-apps
+              endpointslice.kubernetes.io/managed-by: hypershift-playbook
+          addressType: IPv4
+          ports:
+            - name: http
+              port: 80
+              protocol: TCP
+            - name: https
+              port: 443
+              protocol: TCP
+          endpoints: "{{ hypershift_apps_endpoints }}"

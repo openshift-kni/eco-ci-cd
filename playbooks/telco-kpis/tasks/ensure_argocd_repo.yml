@@ -7,10 +7,10 @@
 - name: Restrict the automatic ArgoCD credential to trusted Git hosts
   ansible.builtin.assert:
     that:
-      - (ztp_git_repo_url | regex_replace('^https?://([^/]+).*$', '\1')) in (argocd_git_token_hosts | default(['gitlab.cee.redhat.com']))
+      - (ztp_git_repo_url.split('/')[2]) in (argocd_git_token_hosts | default(['gitlab.cee.redhat.com'], true))
     fail_msg: >-
       Refusing to store git_repo_token for {{ ztp_git_repo_url }}. Add its host
-      to argocd_git_token_hosts if this is intended.
+      ({{ ztp_git_repo_url.split('/')[2] }}) to argocd_git_token_hosts if this is intended.
     quiet: true
 
 - name: List the existing ArgoCD repository secrets
@@ -24,20 +24,21 @@
   register: _argocd_repo_secrets
   no_log: true
 
-- name: Compute the configured repository URLs and the repository host
+- name: Compute the configured repository URLs and the target host
   ansible.builtin.set_fact:
     _argocd_repo_urls: >-
       {{ _argocd_repo_secrets.resources | default([])
          | selectattr('data.url', 'defined')
-         | map(attribute='data.url') | map('b64decode') | list }}
-    _argocd_repo_host: >-
-      {{ ztp_git_repo_url | regex_replace('^(https?://[^/]+).*$', '\1') }}
+         | map(attribute='data.url') | map('b64decode')
+         | map('regex_replace', '/+$', '') | list }}
+    _argocd_repo_url: "{{ ztp_git_repo_url | regex_replace('/+$', '') }}"
+    _argocd_repo_host: "{{ ztp_git_repo_url.split('/')[2] }}"
 
 - name: Check whether the repository or its host already has a credential
   ansible.builtin.set_fact:
     _argocd_repo_covered: >-
-      {{ (ztp_git_repo_url in _argocd_repo_urls)
-         or (_argocd_repo_host in _argocd_repo_urls) }}
+      {{ (_argocd_repo_url in _argocd_repo_urls)
+         or (('https://' ~ _argocd_repo_host) in _argocd_repo_urls) }}
 
 - name: Create the ArgoCD repository credential
   kubernetes.core.k8s:
@@ -47,9 +48,7 @@
       apiVersion: v1
       kind: Secret
       metadata:
-        name: >-
-          ztp-git-{{ _argocd_repo_host | regex_replace('^https?://', '')
-                     | regex_replace('[^A-Za-z0-9]+', '-') | lower }}
+        name: "ztp-git-{{ _argocd_repo_host | regex_replace('[^A-Za-z0-9]+', '-') | lower }}"
         namespace: "{{ openshift_gitops_namespace | default('openshift-gitops') }}"
         labels:
           argocd.argoproj.io/secret-type: repository

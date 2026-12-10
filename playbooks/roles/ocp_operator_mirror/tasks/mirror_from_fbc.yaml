@@ -64,6 +64,8 @@
   when: _seed_oadp_digest.stdout is defined
   delegate_to: localhost
   become: false
+  vars:
+    ansible_remote_tmp: /tmp/.ansible/tmp
   ansible.builtin.copy:
     dest: "{{ ocp_operator_mirror_oadp_digest_file }}"
     content: "{{ {'ocp_operator_mirror_oadp_digest': _seed_oadp_digest.stdout} | to_json }}"

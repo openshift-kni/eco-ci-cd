@@ -41,7 +41,9 @@
       - ztp_cluster_instances[item.spoke].spec.extraLabels.ManagedCluster['group-du-sno-' ~ item.profile] == ''
       - ztp_cluster_instances[item.spoke].spec.extraLabels.ManagedCluster | dict2items
         | selectattr('key', 'match', '^group-du-sno-(baseline|powersave|stdkernel)$') | list | length == 1
-      - ztp_cluster_instances[item.spoke].spec.nodes[0].hostName == _ztp_normalized_vaults[item.spoke].master0.hostname
+      - ztp_cluster_instances[item.spoke].spec.nodes[0].hostName ==
+        (_ztp_normalized_vaults[item.spoke].master0.cluster_hostname
+         | default(_ztp_normalized_vaults[item.spoke].master0.hostname))
       - ztp_cluster_instances[item.spoke].spec.nodes[0].bmcAddress == _ztp_normalized_vaults[item.spoke].master0.bmc_address
       - ztp_cluster_instances[item.spoke].spec.nodes[0].bootMACAddress == _ztp_normalized_vaults[item.spoke].master0.boot_mac_address
     fail_msg: "Rendered ClusterInstance for {{ item.spoke }} is inconsistent"

@@ -1,0 +1,10 @@
+apiVersion: operators.coreos.com/v1alpha1
+kind: CatalogSource
+metadata:
+    name: default-cat-source
+    namespace: openshift-marketplace
+spec:
+    displayName: default-cat-source
+    image: quay.io/example/default-index:v1
+    publisher: Red Hat
+    sourceType: grpc

@@ -1,0 +1,56 @@
+---
+# Catalog sources rendered into common-config-policy (ran-common.yaml.j2).
+#
+# Rules:
+#   - A catalog whose effective entry has an `image` is rendered as a
+#     DefaultCatsrc manifest; an entry whose image is null (or missing) is
+#     NOT rendered. Rendering is per spoke, so profiles can differ.
+#   - `defaults` applies to every profile. `profiles.<profile>` overrides
+#     `defaults` for that profile only (same key wins, image: null removes).
+#
+# To add a catalog (e.g. to serve a new operator from an existing index):
+#   1. Mirror the index image into the hub registries the spokes use
+#      (disconnected.registry.local:5000, path of your choice).
+#   2. Add an entry under `defaults` (all profiles) or under
+#      `profiles.<profile>` (that profile only):
+#         my-operators-custom:
+#           image: disconnected.registry.local:5000/operators/my-index:v5.1
+#           display: My Operator Catalog
+#   3. Point the operator's Subscription at it
+#      (`spec.source: my-operators-custom` in ran-common.yaml.j2 or the
+#      group policy) and regenerate the branch.
+#   4. No other change is needed: the generator picks the entry up per run.
+#
+# To stop rendering a catalog for one profile, set its image to null under
+# `profiles.<profile>` (see arm64 below). To stop it everywhere, set the
+# image to null in `defaults` or drop the entry.
+defaults:
+  redhat-operators-custom:
+    image: disconnected.registry.local:5000/operators/redhat/redhat-operator-index:v5.0
+    # alternative once the hub mirror carries the per-spoke-synced index:
+    # image: disconnected.registry.local:5000/operators/redhat/redhat-operator-index:v5.1-spoke
+    display: Red Hat Operators Catalog
+  redhat-operators-logging-fbc:
+    image: disconnected.registry.local:5000/operators/logging-6.6__v4.22__cluster-logging-rhel9-operator
+    display: Red Hat Logging Operator Catalog
+  redhat-operators-ptp-art:
+    image: disconnected.registry.local:5000/operators/ose-ptp-rhel9-operator
+    display: Red Hat PTP Operator Catalog
+  redhat-operators-sriov-art:
+    image: disconnected.registry.local:5000/operators/ose-sriov-network-rhel9-operator
+    display: Red Hat SRIOV Operator Catalog
+  redhat-operators-storage-art:
+    image: disconnected.registry.local:5000/operators/ose-local-storage-rhel9-operator
+    display: Red Hat SRIOV Operator Catalog
+  certified-operators-custom:
+    image: disconnected.registry.local:5000/operators/redhat/certified-operator-index:v4.22
+    # alternative once the hub mirror carries the per-spoke-synced index:
+    # image: disconnected.registry.local:5000/operators/redhat/certified-operator-index:v5.0-spoke
+    display: Intel SRIOV-FEC Operator
+profiles:
+  arm64:
+    # The certified index serves the SRIOV-FEC operator (Intel x86-only
+    # hardware) and the rebuilt arm64 hub mirrors do not carry it: do not
+    # render this catalog for arm64 spokes. Remove the null line to render
+    # it again (e.g. once a certified operator is needed on arm64).
+    certified-operators-custom: null

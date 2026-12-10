@@ -12,7 +12,8 @@
 #   - threshold_reboot_count: Maximum acceptable reboot count (default from KPI targets: 2)
 #
 # KPI Targets Source:
-#   - Primary: https://gitlab.cee.redhat.com/telcov10n/kpi/-/blob/main/kpi_targets.yaml
+#   - Primary: telcov10n/kpi main @ its current commit — kpi_targets.yaml is
+#     fetched and linked at the resolved commit (see fetch_kpi_targets.yml)
 #   - Fallback: Hardcoded defaults in fetch_kpi_targets.yml
 #   - Environment: Set GITLAB_TOKEN or git_repo_token to access private repository
 #

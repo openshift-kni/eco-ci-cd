@@ -46,6 +46,19 @@
         fail_msg: "Report missing expected sections"
         success_msg: "Report contains all expected sections"
 
+    # ZTP config provenance: pretty display name hyperlinked to the commit
+    # permalink (never a branch-based link).
+    - name: Verify the ZTP config reference is rendered
+      vars:
+        _expected_ztp_row: >-
+          [ztp/5.1-spree-02-baseline @ 7b2be57](https://gitlab.cee.redhat.com/telcov10n/kpi/-/commit/7b2be57ce76d1532e5550175ac17fa8d14098e8b)
+      ansible.builtin.assert:
+        that:
+          - "'ZTP Config' in (report_content.content | b64decode)"
+          - "_expected_ztp_row in (report_content.content | b64decode)"
+        fail_msg: "Report missing the ZTP config reference"
+        success_msg: "Report renders the ZTP config reference"
+
     - name: Verify kernel cmdline is rendered in report
       ansible.builtin.assert:
         that:

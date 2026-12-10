@@ -171,6 +171,17 @@
       ansible.builtin.debug:
         msg: "No OCP release image override — ran playbook will use hub cluster's own release image"
 
+- name: Ensure ArgoCD can read the ZTP git repository
+  hosts: bastion
+  gather_facts: false
+  tasks:
+    - name: Ensure the ArgoCD repository credential
+      ansible.builtin.include_tasks: tasks/ensure_argocd_repo.yml
+      when:
+        - (git_repo_token | default('')) | length > 0
+        - (ztp_git_repo_url | default('')) | length > 0
+        - argocd_repo_autocreate | default(true) | bool
+
 - name: Provision VM-based spoke when defined in Vault
   hosts: hypervisor
   gather_facts: false

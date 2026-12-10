@@ -1,0 +1,11 @@
+apiVersion: policy.open-cluster-management.io/v1
+kind: PolicyGenerator
+metadata:
+  name: ran-group-du-sno-stdkernel
+policyDefaults:
+  placement:
+    labelSelector:
+      matchExpressions:
+        - key: group-du-sno-stdkernel
+          operator: Exists
+policies: []

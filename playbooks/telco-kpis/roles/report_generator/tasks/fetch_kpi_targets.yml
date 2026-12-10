@@ -1,13 +1,16 @@
 ---
 # Fetch KPI targets from canonical GitLab repository
-# Falls back to hardcoded defaults if GitLab is unreachable
-
-- name: Set KPI targets source configuration
-  ansible.builtin.set_fact:
-    _kpi_targets_api_url: >-
-      https://gitlab.cee.redhat.com/api/v4/projects/telcov10n%2Fkpi/repository/files/kpi_targets.yaml/raw?ref=main
-    _kpi_targets_web_url: >-
-      https://gitlab.cee.redhat.com/telcov10n/kpi/-/blob/main/kpi_targets.yaml
+# Falls back to hardcoded defaults if GitLab is unreachable.
+#
+# The targets are fetched at a pinned commit: the main branch's current
+# commit is resolved first and both the API request and the report link
+# use it, so a report always points at the exact kpi_targets.yaml it was
+# built from (a link to the branch would drift when main moves).
+#
+# The commit is resolved through the repository files API (get-file
+# details returns commit_id) rather than /repository/branches: the
+# git_repo_token used here is scoped for repository access, which covers
+# the files API but not branch metadata.
 
 - name: Fetch KPI targets from GitLab
   block:
@@ -16,6 +19,25 @@
         that:
           - kpi_targets_token | default('') | length > 0
         fail_msg: "No KPI targets token provided — falling back to hardcoded defaults"
+
+    - name: Resolve the main branch commit via the repository files API
+      ansible.builtin.uri:
+        url: https://gitlab.cee.redhat.com/api/v4/projects/telcov10n%2Fkpi/repository/files/kpi_targets.yaml?ref=main
+        method: GET
+        headers:
+          PRIVATE-TOKEN: "{{ kpi_targets_token }}"
+        return_content: true
+        timeout: 30
+        validate_certs: false
+      register: _kpi_file_meta
+      no_log: "{{ ansible_verbosity < 3 }}"
+
+    - name: Set KPI targets source configuration at the resolved commit
+      ansible.builtin.set_fact:
+        _kpi_targets_api_url: >-
+          https://gitlab.cee.redhat.com/api/v4/projects/telcov10n%2Fkpi/repository/files/kpi_targets.yaml/raw?ref={{ _kpi_file_meta.json.commit_id }}
+        _kpi_targets_web_url: >-
+          https://gitlab.cee.redhat.com/telcov10n/kpi/-/blob/{{ _kpi_file_meta.json.commit_id }}/kpi_targets.yaml
 
     - name: Download kpi_targets.yaml from GitLab API
       ansible.builtin.uri:
@@ -47,6 +69,7 @@
         kpi_targets: "{{ _selected_kpi_set.categories }}"
         kpi_targets_metadata:
           source_url: "{{ _kpi_targets_web_url }}"
+          source_commit: "{{ _kpi_file_meta.json.commit_id }}"
           valid_from: "{{ _selected_kpi_set.valid_from }}"
           fetched_at: "{{ ansible_date_time.iso8601 }}"
           fallback: false
@@ -161,6 +184,7 @@
       - "KPI Targets Configuration"
       - "=========================================="
       - "Source: {{ kpi_targets_metadata.source_url }}"
+      - "Commit: {{ kpi_targets_metadata.source_commit | default('N/A') }}"
       - "Valid from: {{ kpi_targets_metadata.valid_from }}"
       - "Fetched at: {{ kpi_targets_metadata.fetched_at }}"
       - "Using fallback: {{ kpi_targets_metadata.fallback }}"

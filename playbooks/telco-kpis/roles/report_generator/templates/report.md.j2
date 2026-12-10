@@ -145,6 +145,13 @@
 | **Power Mode** | {{ report_data.cluster_info.power_mode }} |
 | **BIOS Version** | {{ report_data.cluster_info.bios_version }} |
 | **Microcode** | {{ report_data.cluster_info.microcode_version }} |
+{% if report_data.ztp_config is defined and (report_data.ztp_config.commit | default('')) not in ('', 'unknown') %}
+| **ZTP Config** | [{{ report_data.ztp_config.branch | default('unknown') }} @ {{ report_data.ztp_config.commit[:7] }}]({{ report_data.ztp_config.commit_url }}) |
+{% elif report_data.ztp_config is defined %}
+| **ZTP Config** | {{ report_data.ztp_config.branch | default('unknown') }} (commit {{ report_data.ztp_config.commit | default('unknown') }}) |
+{% else %}
+| **ZTP Config** | N/A |
+{% endif %}
 
 {% if report_data.proc_cmdline %}
 ### Kernel cmdline (`/proc/cmdline`)

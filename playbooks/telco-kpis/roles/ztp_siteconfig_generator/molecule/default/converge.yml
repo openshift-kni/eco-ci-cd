@@ -1,0 +1,21 @@
+---
+- name: Converge — generate one branch mixing all five profiles and two arches
+  hosts: localhost
+  gather_facts: true
+
+  vars_files:
+    - vars-fixture.yml
+
+  vars:
+    dry_run: false
+    target_git_branch: molecule-generated
+    commit_output_file: "{{ mol_root }}/pushed-commit"
+    # Exercise the "disable signatures" path (auto: MC included on >= 5.0);
+    # the role default (false, keep verification) is covered by test-v5.2
+    # and test-v422.
+    disable_image_signature_validation: auto
+
+  tasks:
+    - name: Run the generator role
+      ansible.builtin.include_role:
+        name: ztp_siteconfig_generator

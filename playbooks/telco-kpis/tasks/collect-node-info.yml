@@ -434,6 +434,88 @@
     - bios_raw_attributes is defined
     - not (spoke_virtualized | default(false) | bool)
 
+# ── ZTP config provenance (from the hub's ArgoCD) ─────────────────────
+# The hub's "clusters" ArgoCD Application records the repo/branch and the
+# actual synced commit of the ZTP config that produced this spoke. This is
+# best-effort metadata: an unreachable hub or ArgoCD NEVER fails the
+# collection — the reference is filled with 'unknown' and everything else
+# keeps gathering. Links are commit-based (never branch-based) because the
+# branch ref moves or disappears when a branch is overwritten, while the
+# commit stays reachable.
+
+- name: Resolve the hub kubeconfig for the provenance lookup
+  ansible.builtin.set_fact:
+    _ztp_hub_kubeconfig: >-
+      {{ hub_kubeconfig | default('')
+         if (hub_kubeconfig | default('')) | length > 0
+         else ('/home/telcov10n/project/generated/' ~ (hub_cluster | default('')) ~ '/auth/kubeconfig'
+               if (hub_cluster | default('')) | length > 0
+               else '') }}
+
+- name: Query the hub ArgoCD clusters Application (best effort)
+  ansible.builtin.command:
+    argv:
+      - oc
+      - --kubeconfig
+      - "{{ _ztp_hub_kubeconfig }}"
+      - -n
+      - openshift-gitops
+      - get
+      - applications.argoproj.io
+      - clusters
+      - -o
+      - json
+  register: _ztp_argo_app
+  failed_when: false
+  changed_when: false
+  when: _ztp_hub_kubeconfig | length > 0
+
+- name: Parse the ZTP config reference from the ArgoCD Application
+  ansible.builtin.set_fact:
+    ztp_config:
+      repo_url: "{{ _ztp_argo_json.spec.source.repoURL | default('unknown') }}"
+      branch: "{{ _ztp_argo_json.spec.source.targetRevision | default('unknown') }}"
+      commit: "{{ _ztp_argo_json.status.sync.revision | default('unknown') }}"
+      commit_url: >-
+        {{ ((_ztp_argo_json.spec.source.repoURL | default('')) | regex_replace('\.git$', ''))
+           ~ '/-/commit/' ~ (_ztp_argo_json.status.sync.revision | default(''))
+           if (( _ztp_argo_json.spec.source.repoURL | default('')) | length > 0
+               and (_ztp_argo_json.status.sync.revision | default('')) | length > 0)
+           else '' }}
+      path: "{{ _ztp_argo_json.spec.source.path | default('') }}"
+      status: synced
+  vars:
+    _ztp_argo_json: "{{ _ztp_argo_app.stdout | from_json }}"
+  when:
+    - _ztp_argo_app is not skipped
+    - _ztp_argo_app.rc | default(1) == 0
+    - (_ztp_argo_app.stdout | default('')) | length > 0
+
+- name: Warn when the clusters Application tracks another spoke
+  ansible.builtin.set_fact:
+    collection_errors: >-
+      {{ collection_errors + ['ZTP config provenance: the hub clusters Application
+         tracks path ' ~ (ztp_config.path | default('')) ~ ', which does not mention
+         spoke ' ~ spoke_cluster] }}
+  when:
+    - ztp_config is defined
+    - ztp_config.status == 'synced'
+    - spoke_cluster not in (ztp_config.path | default(''))
+
+- name: Fill the ZTP config reference as unknown when ArgoCD is unreachable
+  ansible.builtin.set_fact:
+    ztp_config:
+      repo_url: unknown
+      branch: unknown
+      commit: unknown
+      commit_url: ""
+      path: ""
+      status: unknown
+    collection_errors: >-
+      {{ collection_errors + ['Failed to query the hub ArgoCD clusters Application: '
+         ~ ((_ztp_argo_app.stderr | default('no hub kubeconfig available')) | trim | truncate(120))] }}
+  when: ztp_config is not defined
+
 - name: Build node info JSON
   ansible.builtin.set_fact:
     node_info_json:
@@ -453,6 +535,7 @@
       report_headline: "{{ _report_headline }}"
       virtualized: "{{ spoke_virtualized | default(false) }}"
       hypervisor: "{{ spoke_hypervisor | default('N/A') }}"
+      ztp_config: "{{ ztp_config | default({}) }}"
       manifests:
         performance_profiles: >-
           {{ (performance_profiles.resources | to_nice_yaml | b64encode)

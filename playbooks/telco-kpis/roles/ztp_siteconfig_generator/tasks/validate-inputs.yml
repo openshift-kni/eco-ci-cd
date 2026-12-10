@@ -60,7 +60,6 @@
       - _ztp_normalized_vaults[item].master0.ptp_nic is defined
       - _ztp_normalized_vaults[item].master0.sriov_nics is mapping
       - _ztp_normalized_vaults[item].master0.sriov_nics | length > 0
-      - _ztp_normalized_vaults[item].master0.sriov_device_id is defined
       - _ztp_normalized_vaults[item].masters.base_domain is defined
       - _ztp_normalized_vaults[item].masters.cluster_network_cidr is defined
       - _ztp_normalized_vaults[item].masters.cluster_network_host_prefix is defined

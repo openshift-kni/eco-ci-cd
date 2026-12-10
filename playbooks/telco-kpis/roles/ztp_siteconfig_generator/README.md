@@ -12,6 +12,7 @@ branch.
 | `ocp_version` | `4.22`, `5.0` or `5.1` |
 | `spoke_profiles` | list of `{spoke, profile}` (`profile` = baseline/powersave/stdkernel) |
 | `spoke_vaults` | `{spoke: {master0, masters, nodes}}` — already fetched from Vault by the Jenkins job |
+| `ssh_public_key` | node SSH public key; read once from `ansible/ansible_group_all` (a spoke's own `masters.ssh_public_key` wins if present) |
 | `spoke_dns` | `{spoke: "<hub bastion IP used as DNS>"}` — `HUB_CLUSTER`'s bastion if selected, else the spoke's default hub |
 | `template_repo_url`, `template_repo_branch`, `template_repo_path` | template location |
 | `target_repo_url`, `target_git_branch` | where to push |

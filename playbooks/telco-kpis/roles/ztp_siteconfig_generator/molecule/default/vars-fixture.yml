@@ -14,7 +14,6 @@ mol_masters:
   arch: x86_64
   vendor: Example
   model: TEST
-  ssh_public_key: ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQexampleKeyForTestsOnly test@example.com
 
 mol_nodes:
   ntp_servers: 192.0.2.123,192.0.2.124
@@ -106,6 +105,8 @@ mol_spoke_dns:
   node-a: 192.0.2.53
   node-b: 192.0.2.54
   node-c: 192.0.2.55
+
+ssh_public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleKeyForTestsOnly test@example.com
 
 ocp_version: "5.1"
 spoke_profiles: "{{ mol_spoke_profiles }}"

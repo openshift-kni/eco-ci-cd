@@ -69,8 +69,8 @@
       - spoke_vaults[item].masters.default_gateway is defined
       - spoke_vaults[item].masters.cpu_partitioning_mode is defined
       - spoke_vaults[item].masters.network_type is defined
-      - spoke_vaults[item].masters.ssh_public_key is defined
-      - spoke_vaults[item].masters.ssh_public_key | length > 0
+      - (spoke_vaults[item].masters.ssh_public_key | default('')) | length > 0
+        or (ssh_public_key | default('')) | length > 0
       - spoke_vaults[item].nodes.ntp_servers is defined
       - spoke_dns[item] is defined
     fail_msg: >-

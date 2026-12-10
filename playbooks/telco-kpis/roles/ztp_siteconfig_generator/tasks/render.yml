@@ -109,7 +109,10 @@
     profile: "{{ item.profile }}"
     ocp_version_short: "{{ ztp_short_version }}"
     master0: "{{ spoke_vaults[item.spoke].master0 }}"
-    masters: "{{ spoke_vaults[item.spoke].masters }}"
+    masters: >-
+      {{ spoke_vaults[item.spoke].masters
+         if (spoke_vaults[item.spoke].masters.ssh_public_key | default('')) | length > 0
+         else (spoke_vaults[item.spoke].masters | combine({'ssh_public_key': ssh_public_key})) }}
     nodes: "{{ spoke_vaults[item.spoke].nodes }}"
     dns_server: "{{ spoke_dns[item.spoke] }}"
     nic_names_np: "{{ ztp_nic_names_np or (spoke_vaults[item.spoke].master0.nic_names_preserve | default(false)) }}"

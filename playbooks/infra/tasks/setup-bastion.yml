@@ -7,14 +7,6 @@
   notify:
     - Restart chrony
 
-- name: Allow NTP through firewalld so cluster nodes can sync time from bastion
-  become: true
-  ansible.posix.firewalld:
-    service: ntp
-    permanent: true
-    state: enabled
-    immediate: true
-
 - name: Set up authorized_keys
   become: false
   no_log: true
@@ -87,6 +79,21 @@
       - zip
       - java-21-openjdk
     state: present
+
+- name: Ensure firewalld is started and enabled
+  become: true
+  ansible.builtin.systemd:
+    name: firewalld
+    state: started
+    enabled: true
+
+- name: Allow NTP through firewalld so cluster nodes can sync time from bastion
+  become: true
+  ansible.posix.firewalld:
+    service: ntp
+    permanent: true
+    state: enabled
+    immediate: true
 
 - name: Download GO archive
   ansible.builtin.get_url:

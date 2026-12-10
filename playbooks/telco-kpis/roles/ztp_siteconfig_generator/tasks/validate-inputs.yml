@@ -49,29 +49,29 @@
 - name: Assert each spoke has vault data and the required keys
   ansible.builtin.assert:
     that:
-      - spoke_vaults[item] is defined
-      - spoke_vaults[item].master0 is mapping
-      - spoke_vaults[item].masters is mapping
-      - spoke_vaults[item].nodes is mapping
-      - spoke_vaults[item].master0.hostname is defined
-      - spoke_vaults[item].master0.ansible_host is defined
-      - spoke_vaults[item].master0.bmc_address is defined
-      - spoke_vaults[item].master0.boot_mac_address is defined
-      - spoke_vaults[item].master0.ptp_nic is defined
-      - spoke_vaults[item].master0.sriov_nics is mapping
-      - spoke_vaults[item].master0.sriov_nics | length > 0
-      - spoke_vaults[item].master0.sriov_device_id is defined
-      - spoke_vaults[item].masters.base_domain is defined
-      - spoke_vaults[item].masters.cluster_network_cidr is defined
-      - spoke_vaults[item].masters.cluster_network_host_prefix is defined
-      - spoke_vaults[item].masters.machine_network_cidr is defined
-      - spoke_vaults[item].masters.service_network_cidr is defined
-      - spoke_vaults[item].masters.default_gateway is defined
-      - spoke_vaults[item].masters.cpu_partitioning_mode is defined
-      - spoke_vaults[item].masters.network_type is defined
-      - (spoke_vaults[item].masters.ssh_public_key | default('')) | length > 0
+      - _ztp_normalized_vaults[item] is defined
+      - _ztp_normalized_vaults[item].master0 is mapping
+      - _ztp_normalized_vaults[item].masters is mapping
+      - _ztp_normalized_vaults[item].nodes is mapping
+      - _ztp_normalized_vaults[item].master0.hostname is defined
+      - _ztp_normalized_vaults[item].master0.ansible_host is defined
+      - _ztp_normalized_vaults[item].master0.bmc_address is defined
+      - _ztp_normalized_vaults[item].master0.boot_mac_address is defined
+      - _ztp_normalized_vaults[item].master0.ptp_nic is defined
+      - _ztp_normalized_vaults[item].master0.sriov_nics is mapping
+      - _ztp_normalized_vaults[item].master0.sriov_nics | length > 0
+      - _ztp_normalized_vaults[item].master0.sriov_device_id is defined
+      - _ztp_normalized_vaults[item].masters.base_domain is defined
+      - _ztp_normalized_vaults[item].masters.cluster_network_cidr is defined
+      - _ztp_normalized_vaults[item].masters.cluster_network_host_prefix is defined
+      - _ztp_normalized_vaults[item].masters.machine_network_cidr is defined
+      - _ztp_normalized_vaults[item].masters.service_network_cidr is defined
+      - _ztp_normalized_vaults[item].masters.default_gateway is defined
+      - _ztp_normalized_vaults[item].masters.cpu_partitioning_mode is defined
+      - _ztp_normalized_vaults[item].masters.network_type is defined
+      - (_ztp_normalized_vaults[item].masters.ssh_public_key | default('')) | length > 0
         or (ssh_public_key | default('')) | length > 0
-      - spoke_vaults[item].nodes.ntp_servers is defined
+      - _ztp_normalized_vaults[item].nodes.ntp_servers is defined
       - spoke_dns[item] is defined
     fail_msg: >-
       Spoke {{ item }} is missing required Vault keys. See the site config
@@ -82,16 +82,16 @@
 - name: Assert the interfaces have a MAC key and the boot NIC is identifiable
   ansible.builtin.assert:
     that:
-      - (spoke_vaults[item].master0.sriov_nics.values() | list + [spoke_vaults[item].master0.ptp_nic])
+      - (_ztp_normalized_vaults[item].master0.sriov_nics.values() | list + [_ztp_normalized_vaults[item].master0.ptp_nic])
         | map('regex_replace', '$', '_mac')
-        | difference(spoke_vaults[item].master0.keys() | list)
+        | difference(_ztp_normalized_vaults[item].master0.keys() | list)
         | length == 0
-      - (spoke_vaults[item].master0.disabled_nics | default([]))
+      - (_ztp_normalized_vaults[item].master0.disabled_nics | default([]))
         | map('regex_replace', '$', '_mac')
-        | difference(spoke_vaults[item].master0.keys() | list)
+        | difference(_ztp_normalized_vaults[item].master0.keys() | list)
         | length == 0
-      - (spoke_vaults[item].master0.boot_mac_address | lower) in
-        (spoke_vaults[item].master0 | dict2items | selectattr('key', 'search', '_mac$')
+      - (_ztp_normalized_vaults[item].master0.boot_mac_address | lower) in
+        (_ztp_normalized_vaults[item].master0 | dict2items | selectattr('key', 'search', '_mac$')
          | map(attribute='value') | map('lower') | list)
     fail_msg: >-
       Spoke {{ item }}: every interface in ptp_nic/sriov_nics/disabled_nics
@@ -106,7 +106,7 @@
 - name: Assert the run is homogeneous (same arch)
   ansible.builtin.assert:
     that:
-      - ztp_spokes | map('extract', spoke_vaults) | map(attribute='masters.arch') | unique | length == 1
+      - ztp_spokes | map('extract', _ztp_normalized_vaults) | map(attribute='masters.arch') | unique | length == 1
     fail_msg: >-
       All spokes in one run must share the same arch because the profile
       policies are shared. Split the run (e.g. ARM separately from x86).

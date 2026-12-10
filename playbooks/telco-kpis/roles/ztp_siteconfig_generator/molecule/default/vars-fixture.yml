@@ -44,11 +44,11 @@ mol_master0_node_b:
   bmc_address: redfish-virtualmedia+https://bmc-node-b.example.com/redfish/v1/Systems/System.Embedded.1
   boot_mac_address: "02:00:00:00:02:01"
   ptp_nic: ens1f3np3
-  sriov_nics:
-    fronthaul: ens3f0np0
-    midhaul: ens3f1np1
+  sriov_nics_fronthaul: ens3f0np0
+  sriov_nics_midhaul: ens3f1np1
   sriov_device_id: "1593"
   sriov_vendor: "8086"
+  disabled_nics: "ens1f1np1,ens1f2np2,ens2f0np0,ens2f1np1,ens2f2np2,ens2f3np3,ens3f2np2,ens3f3np3"
   ens1f0np0_mac: "02:00:00:00:02:01"
   ens1f1np1_mac: "02:00:00:00:02:02"
   ens1f2np2_mac: "02:00:00:00:02:03"

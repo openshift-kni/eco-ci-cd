@@ -1,0 +1,40 @@
+---
+- name: Assert the spoke has vault data
+  ansible.builtin.assert:
+    that:
+      - spoke_vaults[ztp_spoke] is defined
+      - spoke_vaults[ztp_spoke].master0 is mapping
+    fail_msg: "No usable Vault data for {{ ztp_spoke }}"
+    quiet: true
+
+- name: Build the SR-IOV role map from the flat keys
+  ansible.builtin.set_fact:
+    _ztp_sriov: {}
+    _ztp_sriov_flat: "{{ spoke_vaults[ztp_spoke].master0 | dict2items | selectattr('key', 'match', '^sriov_nics_') | list }}"
+
+- name: Collect each flat SR-IOV role
+  ansible.builtin.set_fact:
+    _ztp_sriov: "{{ _ztp_sriov | combine({ item.key | regex_replace('^sriov_nics_', ''): item.value }) }}"
+  loop: "{{ _ztp_sriov_flat }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+- name: Normalize disabled_nics (CSV string or list)
+  ansible.builtin.set_fact:
+    _ztp_disabled: "{{ (_ztp_disabled_raw.split(',') | map('trim') | select | list) if _ztp_disabled_raw is string else _ztp_disabled_raw }}"
+  vars:
+    _ztp_disabled_raw: "{{ spoke_vaults[ztp_spoke].master0.disabled_nics | default('') }}"
+
+- name: Build the normalized master0 entry
+  ansible.builtin.set_fact:
+    _ztp_master0: >-
+      {{ spoke_vaults[ztp_spoke].master0 | dict2items
+         | rejectattr('key', 'match', '^sriov_nics_') | items2dict
+         | combine({'sriov_nics': (spoke_vaults[ztp_spoke].master0.sriov_nics | default(_ztp_sriov, true)),
+                    'disabled_nics': _ztp_disabled}) }}
+
+- name: Store the normalized spoke entry
+  ansible.builtin.set_fact:
+    _ztp_normalized_vaults: >-
+      {{ _ztp_normalized_vaults | combine({ ztp_spoke:
+           (spoke_vaults[ztp_spoke] | combine({'master0': _ztp_master0})) }) }}

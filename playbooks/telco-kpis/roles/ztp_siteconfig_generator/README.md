@@ -21,6 +21,11 @@ branch.
 | `overwrite_branch` | allow replacing an existing target branch |
 | `artifact_dir` | preview location (default `/artifacts`) |
 
+The Vault mount only stores flat values, so `master0` carries
+`sriov_nics_<role>` keys and a CSV `disabled_nics`; the role normalizes
+them into `sriov_nics` / list form before validation and rendering
+(nested maps/lists are still accepted, e.g. for direct runs).
+
 ## Behaviour
 
 1. Validate the selections and Vault data (required keys, one profile per

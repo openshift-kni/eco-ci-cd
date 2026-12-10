@@ -1,4 +1,10 @@
 ---
+- name: Normalize the Vault data
+  ansible.builtin.import_tasks: normalize-vaults.yml
+  when:
+    - spoke_vaults is defined
+    - spoke_profiles is defined
+
 - name: Validate inputs
   ansible.builtin.import_tasks: validate-inputs.yml
 

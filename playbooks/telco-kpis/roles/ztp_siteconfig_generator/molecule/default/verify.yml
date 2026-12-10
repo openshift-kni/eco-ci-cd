@@ -66,10 +66,13 @@
     - name: Assert each policy uses its spoke's PTP and SR-IOV interfaces
       ansible.builtin.assert:
         that:
-          - "('interface: ' ~ spoke_vaults[item.item.spoke].master0.ptp_nic) in item.stdout"
-          - "('pfNames: [\"' ~ spoke_vaults[item.item.spoke].master0.sriov_nics.fronthaul ~ '\"]') in item.stdout"
+          - "('interface: ' ~ _m0.ptp_nic) in item.stdout"
+          - "('pfNames: [\"' ~ _fronthaul ~ '\"]') in item.stdout"
         fail_msg: "Per-spoke policy has the wrong interfaces for {{ item.item.spoke }}"
         quiet: true
+      vars:
+        _m0: "{{ spoke_vaults[item.item.spoke].master0 }}"
+        _fronthaul: "{{ _m0.sriov_nics.fronthaul if _m0.sriov_nics is defined else _m0.sriov_nics_fronthaul }}"
       loop: "{{ _pg.results }}"
       loop_control:
         label: "{{ item.item.spoke }}"

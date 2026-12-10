@@ -10,6 +10,10 @@ ztp_work_root: "/tmp/ztp-siteconfig-gen-{{ ansible_date_time.epoch | default('ru
 ztp_git_user_name: "ZTP siteconfig generator"
 ztp_git_user_email: "ztp-siteconfig-automation@example.com"
 
+# The internal GitLab uses a corporate CA the eco-ci-cd image does not
+# trust; other telco-kpis playbooks disable verification for it too.
+ztp_git_ssl_verify: "{{ git_ssl_verify | default(false) | bool }}"
+
 ztp_dry_run: "{{ dry_run | default(false) | bool }}"
 ztp_git_token: "{{ git_repo_token | default('') }}"
 ztp_overwrite_branch: "{{ overwrite_branch | default(false) | bool }}"

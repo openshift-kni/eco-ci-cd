@@ -17,6 +17,7 @@ branch.
 | `template_repo_url`, `template_repo_branch`, `template_repo_path` | template location |
 | `target_repo_url`, `target_git_branch` | where to push |
 | `git_repo_token` | GitLab token; not needed when both URLs are `file://`/local |
+| `git_ssl_verify` | verify the GitLab TLS certificate (default false: the image lacks the corporate CA) |
 | `dry_run` | render + validate + archive a preview, never push |
 | `overwrite_branch` | allow replacing an existing target branch |
 | `artifact_dir` | preview location (default `/artifacts`) |

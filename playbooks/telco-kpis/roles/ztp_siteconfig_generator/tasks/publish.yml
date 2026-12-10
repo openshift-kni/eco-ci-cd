@@ -4,6 +4,8 @@
     argv: [git, ls-remote, --heads, "{{ ztp_target_auth_url }}", "{{ target_git_branch }}"]
   register: _ztp_branch
   changed_when: false
+  environment:
+    GIT_SSL_NO_VERIFY: "{{ (not ztp_git_ssl_verify) | ternary('true', 'false') }}"
   no_log: true
 
 - name: Refuse to overwrite an existing branch unless allowed
@@ -51,6 +53,8 @@
     argv: "{{ ['git', 'push', ztp_target_auth_url, 'HEAD:refs/heads/' ~ target_git_branch]
               + (['--force'] if ztp_overwrite_branch else []) }}"
     chdir: "{{ ztp_staging }}"
+  environment:
+    GIT_SSL_NO_VERIFY: "{{ (not ztp_git_ssl_verify) | ternary('true', 'false') }}"
   no_log: true
 
 - name: Report the generated branch

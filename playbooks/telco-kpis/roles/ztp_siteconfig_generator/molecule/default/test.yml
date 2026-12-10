@@ -1,0 +1,17 @@
+---
+# Complete molecule test — prepare, converge, verify, dry-run and negative cases.
+# Usage: ansible-playbook -i localhost, -c local molecule/default/test.yml
+- name: Prepare the offline repositories
+  ansible.builtin.import_playbook: prepare.yml
+
+- name: Converge
+  ansible.builtin.import_playbook: converge.yml
+
+- name: Verify
+  ansible.builtin.import_playbook: verify.yml
+
+- name: Dry run
+  ansible.builtin.import_playbook: test-dry-run.yml
+
+- name: Negative cases
+  ansible.builtin.import_playbook: test-negative.yml

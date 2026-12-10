@@ -1,0 +1,123 @@
+---
+- name: Assert the required generation inputs are present
+  ansible.builtin.assert:
+    that:
+      - ocp_version is defined
+      - ocp_version in ztp_supported_versions
+      - spoke_profiles is defined
+      - spoke_profiles is sequence
+      - spoke_profiles | length > 0
+      - (spoke_profiles | first) is mapping
+      - spoke_vaults is defined
+      - spoke_vaults is mapping
+      - template_repo_url is defined and template_repo_url | length > 0
+      - template_repo_branch is defined and template_repo_branch | length > 0
+      - target_repo_url is defined and target_repo_url | length > 0
+      - target_git_branch is defined and target_git_branch | length > 0
+      - (template_repo_url is match('^file://|^/')) and (target_repo_url is match('^file://|^/'))
+        or ztp_git_token | length > 0
+      - spoke_dns is defined and spoke_dns is mapping
+    fail_msg: >-
+      Invalid generation inputs. Required: ocp_version, spoke_profiles
+      ([{spoke, profile}]), spoke_vaults, spoke_dns, template_repo_url,
+      template_repo_branch, target_repo_url, target_git_branch and git_repo_token.
+    quiet: true
+
+- name: Derive version and path facts
+  ansible.builtin.set_fact:
+    ztp_spokes: "{{ spoke_profiles | map(attribute='spoke') | list }}"
+    ztp_version_dir: "version_{{ ocp_version }}"
+    ztp_short_version: "v{{ ocp_version | replace('.', '') }}"
+    ztp_template_path: "{{ template_repo_path | default(ztp_template_repo_path) }}"
+    ztp_nic_names_np: "{{ ocp_version is version('5.0', '>=') }}"
+    ztp_repo: "{{ ztp_work_root }}/repo"
+    ztp_staging: "{{ ztp_work_root }}/staging"
+
+- name: Assert each selection has a valid profile and appears once
+  ansible.builtin.assert:
+    that:
+      - item.profile in ztp_profiles
+      - ztp_spokes | unique | length == ztp_spokes | length
+    fail_msg: >-
+      Invalid selection {{ item }}: profile must be one of {{ ztp_profiles }}
+      and each spoke may appear only once per run.
+    quiet: true
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"
+
+- name: Assert each spoke has vault data and the required keys
+  ansible.builtin.assert:
+    that:
+      - spoke_vaults[item] is defined
+      - spoke_vaults[item].master0 is mapping
+      - spoke_vaults[item].masters is mapping
+      - spoke_vaults[item].nodes is mapping
+      - spoke_vaults[item].master0.hostname is defined
+      - spoke_vaults[item].master0.ansible_host is defined
+      - spoke_vaults[item].master0.bmc_address is defined
+      - spoke_vaults[item].master0.boot_mac_address is defined
+      - spoke_vaults[item].master0.ptp_nic is defined
+      - spoke_vaults[item].master0.sriov_nics is mapping
+      - spoke_vaults[item].master0.sriov_nics | length > 0
+      - spoke_vaults[item].master0.sriov_device_id is defined
+      - spoke_vaults[item].masters.base_domain is defined
+      - spoke_vaults[item].masters.cluster_network_cidr is defined
+      - spoke_vaults[item].masters.cluster_network_host_prefix is defined
+      - spoke_vaults[item].masters.machine_network_cidr is defined
+      - spoke_vaults[item].masters.service_network_cidr is defined
+      - spoke_vaults[item].masters.default_gateway is defined
+      - spoke_vaults[item].masters.cpu_partitioning_mode is defined
+      - spoke_vaults[item].masters.network_type is defined
+      - spoke_vaults[item].masters.ssh_public_key is defined
+      - spoke_vaults[item].masters.ssh_public_key | length > 0
+      - spoke_vaults[item].nodes.ntp_servers is defined
+      - spoke_dns[item] is defined
+    fail_msg: >-
+      Spoke {{ item }} is missing required Vault keys. See the site config
+      templates README for the expected Vault schema.
+    quiet: true
+  loop: "{{ ztp_spokes }}"
+
+- name: Assert the interfaces have a MAC key and the boot NIC is identifiable
+  ansible.builtin.assert:
+    that:
+      - (spoke_vaults[item].master0.sriov_nics.values() | list + [spoke_vaults[item].master0.ptp_nic])
+        | map('regex_replace', '$', '_mac')
+        | difference(spoke_vaults[item].master0.keys() | list)
+        | length == 0
+      - (spoke_vaults[item].master0.disabled_nics | default([]))
+        | map('regex_replace', '$', '_mac')
+        | difference(spoke_vaults[item].master0.keys() | list)
+        | length == 0
+      - (spoke_vaults[item].master0.boot_mac_address | lower) in
+        (spoke_vaults[item].master0 | dict2items | selectattr('key', 'search', '_mac$')
+         | map(attribute='value') | map('lower') | list)
+    fail_msg: >-
+      Spoke {{ item }}: every interface in ptp_nic/sriov_nics/disabled_nics
+      needs an <iface>_mac Vault key, and some <iface>_mac must match
+      boot_mac_address.
+    quiet: true
+  loop: "{{ ztp_spokes }}"
+
+# The three profile policy files are shared by the whole branch, so the
+# arch-specific CPU/hugepage tuning must be identical across the run. The PTP
+# interface is site-specific and lives in the per-spoke policy, so it may vary.
+- name: Assert the run is homogeneous (same arch)
+  ansible.builtin.assert:
+    that:
+      - ztp_spokes | map('extract', spoke_vaults) | map(attribute='masters.arch') | unique | length == 1
+    fail_msg: >-
+      All spokes in one run must share the same arch because the profile
+      policies are shared. Split the run (e.g. ARM separately from x86).
+    quiet: true
+
+- name: Build the render job list
+  ansible.builtin.set_fact:
+    ztp_render_jobs: >-
+      {{ (spoke_profiles
+          | map('combine', {'tree': 'acmpolicygenerator', 'src': 'acmpolicygenerator.yaml.j2'})
+          | list)
+         + (spoke_profiles
+            | map('combine', {'tree': 'clusterinstance', 'src': 'clusterinstance.yaml.j2'})
+            | list) }}

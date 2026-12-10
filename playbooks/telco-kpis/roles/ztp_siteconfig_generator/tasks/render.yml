@@ -1,0 +1,139 @@
+---
+- name: Derive authenticated HTTPS URLs (or keep local paths)
+  ansible.builtin.set_fact:
+    ztp_template_auth_url: >-
+      {{ template_repo_url if template_repo_url is match('^file://|^/')
+         else 'https://oauth2:' ~ ztp_git_token ~ '@' ~
+              (template_repo_url | regex_replace('^https?://', '')
+               | regex_replace('^git@', '') | regex_replace(':', '/')) }}
+    ztp_target_auth_url: >-
+      {{ target_repo_url if target_repo_url is match('^file://|^/')
+         else 'https://oauth2:' ~ ztp_git_token ~ '@' ~
+              (target_repo_url | regex_replace('^https?://', '')
+               | regex_replace('^git@', '') | regex_replace(':', '/')) }}
+  no_log: true
+
+- name: Create the work directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0700'
+  loop:
+    - "{{ ztp_work_root }}"
+    - "{{ ztp_staging }}"
+
+- name: Clone the template branch
+  ansible.builtin.git:
+    repo: "{{ ztp_template_auth_url }}"
+    dest: "{{ ztp_repo }}"
+    version: "{{ template_repo_branch }}"
+    depth: 1
+    single_branch: true
+  no_log: true
+
+- name: Record the template commit
+  ansible.builtin.command:
+    argv: [git, rev-parse, HEAD]
+    chdir: "{{ ztp_repo }}"
+  register: _ztp_template_commit
+  changed_when: false
+
+- name: Assert the requested version exists in the template
+  ansible.builtin.stat:
+    path: "{{ ztp_repo }}/{{ ztp_template_path }}/clusterinstance/{{ ztp_version_dir }}"
+  register: _ztp_version_dir
+
+- name: Fail when the template has no directory for the version
+  ansible.builtin.assert:
+    that:
+      - _ztp_version_dir.stat.isdir | default(false)
+    fail_msg: >-
+      Template branch {{ template_repo_branch }} has no
+      {{ ztp_template_path }}/clusterinstance/{{ ztp_version_dir }}.
+      Add the version tree or choose another OCP version.
+    quiet: true
+
+- name: Copy the selected version trees into staging
+  ansible.builtin.copy:
+    src: "{{ ztp_repo }}/{{ ztp_template_path }}/{{ item }}/{{ ztp_version_dir }}/"
+    dest: "{{ ztp_staging }}/{{ item }}/{{ ztp_version_dir }}/"
+    remote_src: true
+    mode: preserve
+  loop:
+    - acmpolicygenerator
+    - clusterinstance
+
+- name: Read the extra-manifest file list
+  ansible.builtin.set_fact:
+    ztp_manifest_files: >-
+      {{ lookup('file', ztp_staging ~ '/clusterinstance/' ~ ztp_version_dir ~ '/manifest-files.txt')
+         .splitlines() | map('trim') | select | list }}
+
+- name: Drop the template-only file list from the output
+  ansible.builtin.file:
+    path: "{{ ztp_staging }}/clusterinstance/{{ ztp_version_dir }}/manifest-files.txt"
+    state: absent
+
+- name: Render the top-level kustomizations
+  ansible.builtin.template:
+    src: "{{ ztp_repo }}/{{ ztp_template_path }}/{{ item }}/kustomization.yaml.j2"
+    dest: "{{ ztp_staging }}/{{ item }}/kustomization.yaml"
+    mode: '0644'
+  loop:
+    - acmpolicygenerator
+    - clusterinstance
+
+- name: Render the version-level kustomizations
+  ansible.builtin.template:
+    src: "{{ ztp_staging }}/{{ item }}/{{ ztp_version_dir }}/kustomization.yaml.j2"
+    dest: "{{ ztp_staging }}/{{ item }}/{{ ztp_version_dir }}/kustomization.yaml"
+    mode: '0644'
+  loop:
+    - acmpolicygenerator
+    - clusterinstance
+  vars:
+    spokes: "{{ ztp_spokes }}"
+    ocp_version_short: "{{ ztp_short_version }}"
+    manifest_files: "{{ ztp_manifest_files }}"
+
+- name: Render the per-spoke manifests
+  ansible.builtin.template:
+    src: "{{ ztp_repo }}/{{ ztp_template_path }}/{{ item.tree }}/{{ ztp_version_dir }}/{{ item.src }}"
+    dest: "{{ ztp_staging }}/{{ item.tree }}/{{ ztp_version_dir }}/{{ item.spoke }}-{{ ztp_short_version }}.yaml"
+    mode: '0644'
+  loop: "{{ ztp_render_jobs }}"
+  loop_control:
+    label: "{{ item.spoke }} {{ item.tree }}"
+  vars:
+    spoke: "{{ item.spoke }}"
+    profile: "{{ item.profile }}"
+    ocp_version_short: "{{ ztp_short_version }}"
+    master0: "{{ spoke_vaults[item.spoke].master0 }}"
+    masters: "{{ spoke_vaults[item.spoke].masters }}"
+    nodes: "{{ spoke_vaults[item.spoke].nodes }}"
+    dns_server: "{{ spoke_dns[item.spoke] }}"
+    nic_names_np: "{{ ztp_nic_names_np or (spoke_vaults[item.spoke].master0.nic_names_preserve | default(false)) }}"
+    nic_name_overrides: "{{ spoke_vaults[item.spoke].master0.nic_name_overrides | default({}) }}"
+
+- name: Find leftover Jinja sources
+  ansible.builtin.find:
+    paths: "{{ ztp_staging }}"
+    patterns: '*.j2'
+    recurse: true
+  register: _ztp_leftover_j2
+
+- name: Remove leftover Jinja sources from the output
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ _ztp_leftover_j2.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+- name: Write generation metadata
+  ansible.builtin.template:
+    src: generation-metadata.yaml.j2
+    dest: "{{ ztp_staging }}/generation-metadata.yaml"
+    mode: '0644'
+  vars:
+    ztp_template_commit: "{{ _ztp_template_commit.stdout | trim }}"

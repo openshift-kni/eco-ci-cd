@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+generators: []
+resources:
+{% for spoke_name in spokes | sort %}
+  - {{ spoke_name }}-{{ ocp_version_short }}.yaml
+{% endfor %}
+configMapGenerator:
+{% for spoke_name in spokes | sort %}
+  - name: extra-manifests-cm
+    namespace: {{ spoke_name }}
+    files:
+{% for manifest_file in manifest_files %}
+      - {{ manifest_file }}
+{% endfor %}
+{% endfor %}
+generatorOptions:
+  disableNameSuffixHash: true

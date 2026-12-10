@@ -1,0 +1,15 @@
+---
+generated_at: "{{ ansible_date_time.iso8601 }}"
+generator: ztp-siteconfig-generator
+ocp_version: "{{ ocp_version }}"
+template:
+  repo: "{{ template_repo_url }}"
+  branch: "{{ template_repo_branch }}"
+  path: "{{ ztp_template_path }}"
+  commit: "{{ ztp_template_commit }}"
+selections:
+{% for selection in spoke_profiles | sort(attribute='spoke') %}
+  - spoke: "{{ selection.spoke }}"
+    profile: "{{ selection.profile }}"
+    dns_server: "{{ spoke_dns[selection.spoke] }}"
+{% endfor %}

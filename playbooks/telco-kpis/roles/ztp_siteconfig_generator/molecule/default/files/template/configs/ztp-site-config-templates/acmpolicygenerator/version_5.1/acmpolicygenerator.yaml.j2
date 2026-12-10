@@ -1,0 +1,30 @@
+{% macro ifname(raw) %}{{ (nic_name_overrides | default({})).get(raw, raw if nic_names_np else (raw | regex_replace('np[0-9]+$', ''))) }}{% endmacro %}
+apiVersion: policy.open-cluster-management.io/v1
+kind: PolicyGenerator
+metadata:
+  name: {{ spoke }}-{{ ocp_version_short }}
+policyDefaults:
+  namespace: ztp-site
+  placement:
+    labelSelector:
+      matchExpressions:
+        - key: sites
+          operator: In
+          values:
+            - {{ spoke }}
+policies:
+  - name: {{ spoke }}-{{ ocp_version_short }}-config-policy
+    manifests:
+{% for role, nic in master0.sriov_nics | dictsort %}
+      - path: source-crs/reference-crs/SriovNetwork.yaml
+        patches:
+          - spec:
+              resourceName: du_{{ role }}
+              nicSelector:
+                pfNames: ["{{ ifname(nic) }}"]
+{% endfor %}
+      - path: source-crs/reference-crs/PtpConfigSlaveForEvent.yaml
+        patches:
+          - spec:
+              profile:
+                - interface: {{ ifname(master0.ptp_nic) }}

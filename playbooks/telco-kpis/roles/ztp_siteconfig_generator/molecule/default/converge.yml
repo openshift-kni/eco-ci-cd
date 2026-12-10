@@ -1,0 +1,16 @@
+---
+- name: Converge — generate a branch with three different profiles
+  hosts: localhost
+  gather_facts: true
+
+  vars_files:
+    - vars-fixture.yml
+
+  vars:
+    dry_run: false
+    target_git_branch: molecule-generated
+
+  tasks:
+    - name: Run the generator role
+      ansible.builtin.include_role:
+        name: ztp_siteconfig_generator

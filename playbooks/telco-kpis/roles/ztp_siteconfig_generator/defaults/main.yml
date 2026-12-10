@@ -1,0 +1,16 @@
+---
+# Render concrete ZTP site configs from the shared template branch and publish
+# them as a new branch.
+
+ztp_supported_versions: ["4.22", "5.0", "5.1"]
+ztp_profiles: ["baseline", "powersave", "stdkernel"]
+ztp_template_repo_path: "configs/ztp-site-config-templates"
+
+ztp_work_root: "/tmp/ztp-siteconfig-gen-{{ ansible_date_time.epoch | default('run') }}"
+ztp_git_user_name: "ZTP siteconfig generator"
+ztp_git_user_email: "ztp-siteconfig-automation@example.com"
+
+ztp_dry_run: "{{ dry_run | default(false) | bool }}"
+ztp_git_token: "{{ git_repo_token | default('') }}"
+ztp_overwrite_branch: "{{ overwrite_branch | default(false) | bool }}"
+ztp_artifact_dir: "{{ artifact_dir | default('/artifacts') }}"

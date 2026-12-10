@@ -1,0 +1,19 @@
+apiVersion: siteconfig.open-cluster-management.io/v1alpha1
+kind: ClusterInstance
+metadata:
+  name: "cluster-instance-{{ spoke }}"
+  namespace: "{{ spoke }}"
+spec:
+  clusterName: "{{ spoke }}"
+  clusterImageSetNameRef: "{{ ocp_version }}"
+  extraLabels:
+    ManagedCluster:
+      group-du-sno: ""
+      group-du-sno-{{ profile }}: ""
+      common: "true"
+      du-profile: "v{{ ocp_version }}"
+      sites: "{{ spoke }}"
+  nodes:
+    - hostName: "{{ master0.hostname }}"
+      bmcAddress: "{{ master0.bmc_address }}"
+      bootMACAddress: "{{ master0.boot_mac_address }}"

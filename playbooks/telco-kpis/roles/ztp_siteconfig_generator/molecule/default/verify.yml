@@ -1,0 +1,92 @@
+---
+- name: Verify the generated branch
+  hosts: localhost
+  gather_facts: false
+
+  vars_files:
+    - vars-fixture.yml
+
+  vars:
+    mol_branch: molecule-generated
+    mol_git: "git --git-dir={{ mol_root }}/target.git"
+
+  tasks:
+    - name: List the generated tree
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", ls-tree, -r, --name-only, "{{ mol_branch }}"]
+      register: _tree
+      changed_when: false
+
+    - name: Assert the expected files are present and no Jinja remains
+      ansible.builtin.assert:
+        that:
+          - "'acmpolicygenerator/version_5.1/kustomization.yaml' in _tree.stdout_lines"
+          - "'clusterinstance/version_5.1/kustomization.yaml' in _tree.stdout_lines"
+          - "'generation-metadata.yaml' in _tree.stdout_lines"
+          - _tree.stdout_lines | select('search', '\\.j2$') | list | length == 0
+          - _tree.stdout_lines | select('search', 'source-crs/reference-crs/SriovNetwork.yaml') | list | length == 1
+        fail_msg: "Generated tree is missing files or still contains .j2 sources"
+
+    - name: Read the generated ClusterInstances
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show,
+               "{{ mol_branch }}:clusterinstance/version_5.1/{{ item.spoke }}-v51.yaml"]
+      register: _ci
+      loop: "{{ mol_spoke_profiles }}"
+      loop_control:
+        label: "{{ item.spoke }}"
+      changed_when: false
+
+    - name: Assert labels, profile and DNS per spoke
+      ansible.builtin.assert:
+        that:
+          - (item.stdout | from_yaml).spec.clusterName == item.item.spoke
+          - (item.stdout | from_yaml).spec.clusterImageSetNameRef == ocp_version
+          - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster.sites == item.item.spoke
+          - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster['group-du-sno'] == ''
+          - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster['group-du-sno-' ~ item.item.profile] == ''
+          - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster | dict2items
+            | selectattr('key', 'match', '^group-du-sno-(baseline|powersave|stdkernel)$') | list | length == 1
+        fail_msg: "ClusterInstance labels are wrong for {{ item.item.spoke }}"
+        quiet: true
+      loop: "{{ _ci.results }}"
+      loop_control:
+        label: "{{ item.item.spoke }}"
+
+    - name: Read the generated per-spoke policies
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show,
+               "{{ mol_branch }}:acmpolicygenerator/version_5.1/{{ item.spoke }}-v51.yaml"]
+      register: _pg
+      loop: "{{ mol_spoke_profiles }}"
+      loop_control:
+        label: "{{ item.spoke }}"
+      changed_when: false
+
+    - name: Assert each policy uses its spoke's PTP and SR-IOV interfaces
+      ansible.builtin.assert:
+        that:
+          - "('interface: ' ~ spoke_vaults[item.item.spoke].master0.ptp_nic) in item.stdout"
+          - "('pfNames: [\"' ~ spoke_vaults[item.item.spoke].master0.sriov_nics.fronthaul ~ '\"]') in item.stdout"
+        fail_msg: "Per-spoke policy has the wrong interfaces for {{ item.item.spoke }}"
+        quiet: true
+      loop: "{{ _pg.results }}"
+      loop_control:
+        label: "{{ item.item.spoke }}"
+
+    - name: Read the metadata and the top-level kustomization
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ item }}"]
+      register: _meta
+      loop:
+        - generation-metadata.yaml
+        - clusterinstance/kustomization.yaml
+      changed_when: false
+
+    - name: Assert the metadata records the selections and the version is selected
+      ansible.builtin.assert:
+        that:
+          - (_meta.results[0].stdout | from_yaml).ocp_version == ocp_version
+          - (_meta.results[0].stdout | from_yaml).selections | length == mol_spoke_profiles | length
+          - (_meta.results[1].stdout | from_yaml).resources == ['version_' ~ ocp_version]
+        quiet: true

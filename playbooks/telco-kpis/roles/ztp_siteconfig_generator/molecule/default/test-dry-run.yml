@@ -1,0 +1,35 @@
+---
+- name: Dry run archives a preview and pushes nothing
+  hosts: localhost
+  gather_facts: true
+
+  vars_files:
+    - vars-fixture.yml
+
+  vars:
+    dry_run: true
+    target_git_branch: molecule-dry-run
+
+  tasks:
+    - name: Run the generator in dry-run mode
+      ansible.builtin.include_role:
+        name: ztp_siteconfig_generator
+
+    - name: Check the preview metadata
+      ansible.builtin.stat:
+        path: "{{ mol_root }}/artifacts/ztp-siteconfig-preview/generation-metadata.yaml"
+      register: _preview
+
+    - name: Assert the preview exists and the branch was not pushed
+      ansible.builtin.command:
+        argv: [git, "ls-remote", "--heads", "{{ mol_root }}/target.git", "molecule-dry-run"]
+      register: _remote
+      changed_when: false
+
+    - name: Assert dry-run behaviour
+      ansible.builtin.assert:
+        that:
+          - _preview.stat.exists
+          - _remote.stdout | trim | length == 0
+        fail_msg: "Dry run did not archive a preview or pushed a branch"
+        quiet: true

@@ -38,6 +38,37 @@
         else 'ocp__' ~ ocp_operator_mirror_version ~ '__' ~ operator.fbc_iib_repo
       }}
 
+- name: Resolve the seed OADP catalog tag
+  when:
+    - operator.catalog | default('') == 'oadp-fbc'
+    - ocp_operator_mirror_oadp_digest_file is defined
+  ansible.builtin.command: >-
+    skopeo inspect --no-tags --format {% raw %}'{{ .Digest }}'{% endraw %}
+    --authfile "{{ ocp_operator_mirror_pull_secret_path }}"
+    "docker://{{ operator.ocp_operator_mirror_fbc_image_base | default(ocp_operator_mirror_fbc_image_base) }}:{{ fbc_tag }}"
+  register: _seed_oadp_digest
+  changed_when: false
+
+- name: Select the FBC image reference
+  vars:
+    _catalog_base: "{{ operator.ocp_operator_mirror_fbc_image_base | default(ocp_operator_mirror_fbc_image_base) }}"
+    _catalog_digest: >-
+      {{
+        (ocp_operator_mirror_oadp_digest | default(_seed_oadp_digest.stdout | default('')))
+        if operator.catalog | default('') == 'oadp-fbc' else ''
+      }}
+  ansible.builtin.set_fact:
+    _fbc_pullspec: "{{ _catalog_base ~ (('@' ~ _catalog_digest) if _catalog_digest else (':' ~ fbc_tag)) }}"
+
+- name: Save the resolved OADP digest for target mirroring
+  when: _seed_oadp_digest.stdout is defined
+  delegate_to: localhost
+  become: false
+  ansible.builtin.copy:
+    dest: "{{ ocp_operator_mirror_oadp_digest_file }}"
+    content: "{{ {'ocp_operator_mirror_oadp_digest': _seed_oadp_digest.stdout} | to_json }}"
+    mode: '0644'
+
 - name: Remove FBC index image (if present)
   containers.podman.podman_image:
     name: "{{ operator.ocp_operator_mirror_fbc_image_base | default(ocp_operator_mirror_fbc_image_base) }}"
@@ -51,8 +82,7 @@
   delay: 10
   until: image_info is success
   containers.podman.podman_image:
-    name: "{{ operator.ocp_operator_mirror_fbc_image_base | default(ocp_operator_mirror_fbc_image_base) }}"
-    tag: "{{ fbc_tag }}"
+    name: "{{ _fbc_pullspec }}"
     state: present
     force: true
     authfile: "{{ ocp_operator_mirror_pull_secret_path }}"
@@ -71,7 +101,7 @@
   changed_when: true
   ansible.builtin.command: >-
     skopeo copy --all --retry-times 3 --authfile "{{ ocp_operator_mirror_pull_secret_path }}"
-    "docker://{{ operator.ocp_operator_mirror_fbc_image_base | default(ocp_operator_mirror_fbc_image_base) }}:{{ fbc_tag }}"
+    "docker://{{ _fbc_pullspec }}"
     "docker://{{ ocp_operator_mirror_registry_url }}/{{ ocp_operator_mirror_folder }}/{{ operator.fbc_iib_repo }}"
 
 - name: Mirror sigstore signature for FBC index image (stage, OCP 4.21+ workaround)
@@ -85,7 +115,7 @@
         --no-tags
         --format {% raw %}'{{ .Digest }}'{% endraw %}
         --authfile {{ ocp_operator_mirror_pull_secret_path }}
-        docker://{{ operator.ocp_operator_mirror_fbc_image_base }}:{{ fbc_tag }}
+        docker://{{ _fbc_pullspec }}
       register: _fbc_digest_result
       changed_when: false
 
@@ -106,7 +136,7 @@
 - name: Create temporary container
   containers.podman.podman_container:
     name: "{{ ocp_operator_mirror_fbc_tmp_container_prefix }}{{ operator.fbc_iib_repo }}"
-    image: "{{ (operator.ocp_operator_mirror_fbc_image_base | default(ocp_operator_mirror_fbc_image_base)) }}:{{ fbc_tag }}"
+    image: "{{ _fbc_pullspec }}"
     state: created
 
 - name: Copy /configs from container

@@ -3,7 +3,15 @@
 # them as a new branch.
 
 ztp_supported_versions: ["4.22", "5.0", "5.1"]
-ztp_profiles: ["baseline", "powersave", "stdkernel"]
+# A profile is "platform + tuning". Profiles are selected once per spoke and
+# map to exactly one group-du-sno-<profile> label.
+ztp_profiles: ["baseline", "powersave", "stdkernel", "vm-x86", "arm64"]
+ztp_baremetal_x86_profiles: ["baseline", "powersave", "stdkernel"]
+# Extra-manifest list class per profile: the file list baked into the spoke's
+# extra-manifests-cm (manifest-files*.txt in the version tree).
+ztp_profile_manifest_class:
+  vm-x86: vm
+  arm64: arm64
 ztp_template_repo_path: "configs/ztp-site-config-templates"
 
 ztp_work_root: "/tmp/ztp-siteconfig-gen-{{ ansible_date_time.epoch | default('run') }}"

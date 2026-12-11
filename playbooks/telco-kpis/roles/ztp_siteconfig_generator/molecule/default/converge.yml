@@ -1,5 +1,5 @@
 ---
-- name: Converge — generate a branch with three different profiles
+- name: Converge — generate one branch mixing all five profiles and two arches
   hosts: localhost
   gather_facts: true
 

@@ -2,6 +2,9 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 generators:
   - ran-common.yaml
+  - ran-group-du-sno-arm64.yaml
+  - ran-group-du-sno-vm-x86.yaml
+  - ran-group-du-sno.yaml
   - ran-group-du-sno-baseline.yaml
   - ran-group-du-sno-powersave.yaml
   - ran-group-du-sno-stdkernel.yaml

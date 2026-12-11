@@ -15,6 +15,34 @@ mol_masters:
   vendor: Example
   model: TEST
 
+# KVM virtual master: same arch, different platform marker.
+mol_masters_vm:
+  base_domain: example.com
+  cluster_network_cidr: 10.128.0.0/14
+  cluster_network_host_prefix: "23"
+  machine_network_cidr: 192.0.2.0/24
+  service_network_cidr: 172.30.0.0/16
+  default_gateway: 192.0.2.254
+  cpu_partitioning_mode: AllNodes
+  network_type: OVNKubernetes
+  arch: x86_64
+  vendor: KVM
+  model: VM
+
+# Grace-Hopper-style aarch64 node.
+mol_masters_arm:
+  base_domain: example.com
+  cluster_network_cidr: 10.128.0.0/14
+  cluster_network_host_prefix: "23"
+  machine_network_cidr: 192.0.2.0/24
+  service_network_cidr: 172.30.0.0/16
+  default_gateway: 192.0.2.254
+  cpu_partitioning_mode: AllNodes
+  network_type: OVNKubernetes
+  arch: aarch64
+  vendor: Example
+  model: ARM64
+
 mol_nodes:
   ntp_servers: 192.0.2.123,192.0.2.124
 
@@ -82,10 +110,42 @@ mol_master0_node_c:
   ens3f2np2_mac: "02:00:00:00:03:07"
   ens3f3np3_mac: "02:00:00:00:03:08"
 
+# KVM VM: virtio-style interface names.
+mol_master0_node_d:
+  hostname: node-d.example.com
+  ansible_host: 192.0.2.14
+  bmc_address: redfish-virtualmedia+https://bmc-node-d.example.com/redfish/v1/Systems/System.Embedded.1
+  boot_mac_address: "02:00:00:00:04:01"
+  ptp_nic: enp2s0
+  sriov_nics:
+    fronthaul: enp3s0
+    midhaul: enp4s0
+  enp1s0_mac: "02:00:00:00:04:01"
+  enp2s0_mac: "02:00:00:00:04:02"
+  enp3s0_mac: "02:00:00:00:04:03"
+  enp4s0_mac: "02:00:00:00:04:04"
+
+# aarch64 bare metal: needs the arm64 Ironic agent on an amd64 hub.
+mol_master0_node_e:
+  hostname: node-e.example.com
+  ansible_host: 192.0.2.15
+  bmc_address: redfish-virtualmedia+https://bmc-node-e.example.com/redfish/v1/Systems/System.Embedded.1
+  boot_mac_address: "02:00:00:00:05:01"
+  ptp_nic: enp1s0f0np0
+  sriov_nics:
+    fronthaul: enP2s2f0np0
+    midhaul: enP2s2f1np1
+  ironic_agent_image_override: quay.io/example/arm64-ironic-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  enp1s0f0np0_mac: "02:00:00:00:05:01"
+  enP2s2f0np0_mac: "02:00:00:00:05:02"
+  enP2s2f1np1_mac: "02:00:00:00:05:03"
+
 mol_spoke_profiles:
   - { spoke: node-a, profile: baseline }
   - { spoke: node-b, profile: powersave }
   - { spoke: node-c, profile: stdkernel }
+  - { spoke: node-d, profile: vm-x86 }
+  - { spoke: node-e, profile: arm64 }
 
 mol_spoke_vaults:
   node-a:
@@ -100,11 +160,21 @@ mol_spoke_vaults:
     master0: "{{ mol_master0_node_c }}"
     masters: "{{ mol_masters }}"
     nodes: "{{ mol_nodes }}"
+  node-d:
+    master0: "{{ mol_master0_node_d }}"
+    masters: "{{ mol_masters_vm }}"
+    nodes: "{{ mol_nodes }}"
+  node-e:
+    master0: "{{ mol_master0_node_e }}"
+    masters: "{{ mol_masters_arm }}"
+    nodes: "{{ mol_nodes }}"
 
 mol_spoke_dns:
   node-a: 192.0.2.53
   node-b: 192.0.2.54
   node-c: 192.0.2.55
+  node-d: 192.0.2.56
+  node-e: 192.0.2.57
 
 ssh_public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleKeyForTestsOnly test@example.com
 

@@ -11,24 +11,89 @@
     target_git_branch: molecule-negative
 
   tasks:
-    - name: Mixed architectures in one run are rejected
+    - name: A bare-metal profile on a VM is rejected
       block:
-        - name: Generate with a mixed-arch selection
+        - name: Generate a VM spoke with the baseline profile
           ansible.builtin.include_role:
             name: ztp_siteconfig_generator
           vars:
-            spoke_vaults: >-
-              {{ mol_spoke_vaults | combine({
-                   'node-c': {
-                     'master0': mol_master0_node_c,
-                     'masters': mol_masters | combine({'arch': 'aarch64'}),
-                     'nodes': mol_nodes }}) }}
+            spoke_profiles:
+              - { spoke: node-d, profile: baseline }
       rescue:
-        - name: Assert the arch split message
+        - name: Assert the platform/profile message
           ansible.builtin.assert:
             that:
-              - "'same arch' in ansible_failed_result.msg"
+              - "'cannot use profile' in _failure_text"
             quiet: true
+          vars:
+            _failure_text: >-
+              {{ ansible_failed_result.msg | default('') ~ ' ' ~
+                 (ansible_failed_result.results | default([]) | map(attribute='msg') | join(' ')) }}
+
+    - name: The vm-x86 profile on bare metal is rejected
+      block:
+        - name: Generate a bare-metal spoke with the vm-x86 profile
+          ansible.builtin.include_role:
+            name: ztp_siteconfig_generator
+          vars:
+            spoke_profiles:
+              - { spoke: node-a, profile: vm-x86 }
+      rescue:
+        - name: Assert the platform/profile message
+          ansible.builtin.assert:
+            that:
+              - "'cannot use profile' in _failure_text"
+            quiet: true
+          vars:
+            _failure_text: >-
+              {{ ansible_failed_result.msg | default('') ~ ' ' ~
+                 (ansible_failed_result.results | default([]) | map(attribute='msg') | join(' ')) }}
+
+    - name: The arm64 profile on x86 hardware is rejected
+      block:
+        - name: Generate an x86 spoke with the arm64 profile
+          ansible.builtin.include_role:
+            name: ztp_siteconfig_generator
+          vars:
+            spoke_profiles:
+              - { spoke: node-a, profile: arm64 }
+      rescue:
+        - name: Assert the platform/profile message
+          ansible.builtin.assert:
+            that:
+              - "'cannot use profile' in _failure_text"
+            quiet: true
+          vars:
+            _failure_text: >-
+              {{ ansible_failed_result.msg | default('') ~ ' ' ~
+                 (ansible_failed_result.results | default([]) | map(attribute='msg') | join(' ')) }}
+
+    - name: ARM64 without the Ironic agent override is rejected
+      block:
+        - name: Generate an arm64 spoke with no override
+          ansible.builtin.include_role:
+            name: ztp_siteconfig_generator
+          vars:
+            spoke_profiles:
+              - { spoke: node-e, profile: arm64 }
+            spoke_vaults: >-
+              {{ mol_spoke_vaults | combine({
+                   'node-e': {
+                     'master0': mol_master0_node_e | dict2items
+                                | rejectattr('key', 'equalto', 'ironic_agent_image_override')
+                                | list | items2dict,
+                     'masters': mol_masters_arm,
+                     'nodes': mol_nodes }}) }}
+      rescue:
+        - name: Assert the override message
+          ansible.builtin.assert:
+            that:
+              - "'ironic_agent_image_override' in _failure_text"
+            quiet: true
+          vars:
+            _failure_text: >-
+              {{ ansible_failed_result.msg | default('') ~ ' ' ~
+                 (ansible_failed_result.results | default([]) | map(attribute='msg') | join(' ')) }}
 
     - name: A duplicate spoke is rejected
       block:

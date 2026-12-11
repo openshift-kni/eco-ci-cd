@@ -29,7 +29,7 @@
     version: "{{ template_repo_branch }}"
     depth: 1
     single_branch: true
-  no_log: true
+  no_log: "{{ ansible_verbosity < 3 }}"
 
 - name: Record the template commit
   ansible.builtin.command:
@@ -63,16 +63,37 @@
     - acmpolicygenerator
     - clusterinstance
 
-- name: Read the extra-manifest file list
+- name: Read the extra-manifest file lists
+  ansible.builtin.set_fact:
+    _ztp_manifest_lists:
+      default: >-
+        {{ lookup('file', ztp_staging ~ '/clusterinstance/' ~ ztp_version_dir ~ '/manifest-files.txt')
+           .splitlines() | map('trim') | select | list }}
+      vm: >-
+        {{ lookup('file', ztp_staging ~ '/clusterinstance/' ~ ztp_version_dir ~ '/manifest-files-vm.txt')
+           .splitlines() | map('trim') | select | list }}
+      arm64: >-
+        {{ lookup('file', ztp_staging ~ '/clusterinstance/' ~ ztp_version_dir ~ '/manifest-files-arm64.txt')
+           .splitlines() | map('trim') | select | list }}
+
+- name: Select the extra-manifest list for each spoke
   ansible.builtin.set_fact:
     ztp_manifest_files: >-
-      {{ lookup('file', ztp_staging ~ '/clusterinstance/' ~ ztp_version_dir ~ '/manifest-files.txt')
-         .splitlines() | map('trim') | select | list }}
+      {{ ztp_manifest_files | default({})
+         | combine({ item.spoke:
+             _ztp_manifest_lists[ztp_profile_manifest_class.get(item.profile, 'default')] }) }}
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"
 
-- name: Drop the template-only file list from the output
+- name: Drop the template-only file lists from the output
   ansible.builtin.file:
-    path: "{{ ztp_staging }}/clusterinstance/{{ ztp_version_dir }}/manifest-files.txt"
+    path: "{{ ztp_staging }}/clusterinstance/{{ ztp_version_dir }}/{{ item }}"
     state: absent
+  loop:
+    - manifest-files.txt
+    - manifest-files-vm.txt
+    - manifest-files-arm64.txt
 
 - name: Render the top-level kustomizations
   ansible.builtin.template:

@@ -10,7 +10,7 @@ configMapGenerator:
   - name: extra-manifests-cm
     namespace: {{ spoke_name }}
     files:
-{% for manifest_file in manifest_files %}
+{% for manifest_file in manifest_files[spoke_name] %}
       - {{ manifest_file }}
 {% endfor %}
 {% endfor %}

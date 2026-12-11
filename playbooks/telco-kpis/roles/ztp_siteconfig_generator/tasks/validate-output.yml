@@ -40,7 +40,12 @@
       - ztp_cluster_instances[item.spoke].spec.extraLabels.ManagedCluster['group-du-sno'] == ''
       - ztp_cluster_instances[item.spoke].spec.extraLabels.ManagedCluster['group-du-sno-' ~ item.profile] == ''
       - ztp_cluster_instances[item.spoke].spec.extraLabels.ManagedCluster | dict2items
-        | selectattr('key', 'match', '^group-du-sno-(baseline|powersave|stdkernel)$') | list | length == 1
+        | selectattr('key', 'match', '^group-du-sno-(baseline|powersave|stdkernel|vm-x86|arm64)$') | list | length == 1
+      - ztp_cluster_instances[item.spoke].spec.cpuArchitecture == _ztp_normalized_vaults[item.spoke].masters.arch
+      - ztp_cluster_instances[item.spoke].spec.nodes[0].cpuArchitecture == _ztp_normalized_vaults[item.spoke].masters.arch
+      - (_ztp_normalized_vaults[item.spoke].masters.arch != 'aarch64')
+        or (ztp_cluster_instances[item.spoke].spec.nodes[0].extraAnnotations.InfraEnv['infraenv.agent-install.openshift.io/ironic-agent-image-override']
+            == _ztp_normalized_vaults[item.spoke].master0.ironic_agent_image_override)
       - ztp_cluster_instances[item.spoke].spec.nodes[0].hostName ==
         (_ztp_normalized_vaults[item.spoke].master0.cluster_hostname
          | default(_ztp_normalized_vaults[item.spoke].master0.hostname))
@@ -108,6 +113,7 @@
   loop:
     - schema.openapi
     - source-crs/reference-crs
+    - source-crs/optional-extra-manifest
   loop_control:
     label: "{{ item }}"
 

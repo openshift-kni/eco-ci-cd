@@ -68,6 +68,8 @@
       - _ztp_normalized_vaults[item].masters.default_gateway is defined
       - _ztp_normalized_vaults[item].masters.cpu_partitioning_mode is defined
       - _ztp_normalized_vaults[item].masters.network_type is defined
+      - _ztp_normalized_vaults[item].masters.arch is defined
+      - _ztp_normalized_vaults[item].masters.arch in ['x86_64', 'aarch64']
       - (_ztp_normalized_vaults[item].masters.ssh_public_key | default('')) | length > 0
         or (ssh_public_key | default('')) | length > 0
       - _ztp_normalized_vaults[item].nodes.ntp_servers is defined
@@ -99,17 +101,48 @@
     quiet: true
   loop: "{{ ztp_spokes }}"
 
-# The three profile policy files are shared by the whole branch, so the
-# arch-specific CPU/hugepage tuning must be identical across the run. The PTP
-# interface is site-specific and lives in the per-spoke policy, so it may vary.
-- name: Assert the run is homogeneous (same arch)
+# A profile is "platform + tuning", so the profile must match the spoke's
+# Vault arch/model. This is what keeps a bare-metal profile off a KVM VM (and
+# vice versa) instead of silently applying invalid CPU ranges and NUMA policy.
+- name: Classify each spoke's platform
+  ansible.builtin.set_fact:
+    _ztp_platforms: "{{ _ztp_platforms | default({}) }}"
+
+- name: Build the platform classification per spoke
+  ansible.builtin.set_fact:
+    _ztp_platforms: >-
+      {{ _ztp_platforms | combine({ item.spoke: {
+           'arch': _ztp_normalized_vaults[item.spoke].masters.arch,
+           'is_vm': (((_ztp_normalized_vaults[item.spoke].masters.model | default('') | lower)
+                      in ['vm', 'virtual', 'kvm'])
+                     or ((_ztp_normalized_vaults[item.spoke].masters.vendor | default('') | lower)
+                      in ['kvm', 'qemu'])) } }) }}
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}"
+
+- name: Assert the selected profile matches the spoke platform
   ansible.builtin.assert:
     that:
-      - ztp_spokes | map('extract', _ztp_normalized_vaults) | map(attribute='masters.arch') | unique | length == 1
+      - (item.profile not in ztp_baremetal_x86_profiles)
+        or (_ztp_platforms[item.spoke].arch == 'x86_64' and not _ztp_platforms[item.spoke].is_vm)
+      - (item.profile != 'vm-x86')
+        or (_ztp_platforms[item.spoke].arch == 'x86_64' and _ztp_platforms[item.spoke].is_vm)
+      - (item.profile != 'arm64')
+        or (_ztp_platforms[item.spoke].arch == 'aarch64' and not _ztp_platforms[item.spoke].is_vm)
+      - item.profile != 'arm64'
+        or _ztp_normalized_vaults[item.spoke].master0.ironic_agent_image_override is defined
     fail_msg: >-
-      All spokes in one run must share the same arch because the profile
-      policies are shared. Split the run (e.g. ARM separately from x86).
+      Spoke {{ item.spoke }} (arch={{ _ztp_platforms[item.spoke].arch }},
+      vm={{ _ztp_platforms[item.spoke].is_vm }}) cannot use profile
+      {{ item.profile }}. Bare-metal x86 profiles require arch x86_64 and a
+      non-VM model; vm-x86 requires a VM (model VM / vendor KVM); arm64
+      requires arch aarch64, a non-VM model and a Vault
+      master0.ironic_agent_image_override.
     quiet: true
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"
 
 - name: Build the render job list
   ansible.builtin.set_fact:

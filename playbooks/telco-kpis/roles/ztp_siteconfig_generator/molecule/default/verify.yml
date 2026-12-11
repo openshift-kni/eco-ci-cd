@@ -46,7 +46,13 @@
           - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster['group-du-sno'] == ''
           - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster['group-du-sno-' ~ item.item.profile] == ''
           - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster | dict2items
-            | selectattr('key', 'match', '^group-du-sno-(baseline|powersave|stdkernel)$') | list | length == 1
+            | selectattr('key', 'match', '^group-du-sno-(baseline|powersave|stdkernel|vm-x86|arm64)$') | list | length == 1
+          - (item.stdout | from_yaml).spec.cpuArchitecture == spoke_vaults[item.item.spoke].masters.arch
+          - (item.stdout | from_yaml).spec.nodes[0].cpuArchitecture == spoke_vaults[item.item.spoke].masters.arch
+          - "'ClusterAPI' in (item.stdout | from_yaml).spec.installConfigOverrides"
+          - (spoke_vaults[item.item.spoke].masters.arch != 'aarch64')
+            or ((item.stdout | from_yaml).spec.nodes[0].extraAnnotations.InfraEnv['infraenv.agent-install.openshift.io/ironic-agent-image-override']
+                == spoke_vaults[item.item.spoke].master0.ironic_agent_image_override)
         fail_msg: "ClusterInstance labels are wrong for {{ item.item.spoke }}"
         quiet: true
       loop: "{{ _ci.results }}"
@@ -92,4 +98,44 @@
           - (_meta.results[0].stdout | from_yaml).ocp_version == ocp_version
           - (_meta.results[0].stdout | from_yaml).selections | length == mol_spoke_profiles | length
           - (_meta.results[1].stdout | from_yaml).resources == ['version_' ~ ocp_version]
+        quiet: true
+
+    - name: Read the generated profile policies and the per-spoke manifest lists
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ item }}"]
+      register: _profiles
+      loop:
+        - acmpolicygenerator/version_5.1/ran-group-du-sno-vm-x86.yaml
+        - acmpolicygenerator/version_5.1/ran-group-du-sno-arm64.yaml
+        - clusterinstance/version_5.1/kustomization.yaml
+      changed_when: false
+
+    - name: Assert the vm-x86 profile uses the VM NUMA/CPU shape
+      ansible.builtin.assert:
+        that:
+          - "'topologyPolicy: best-effort' in _profiles.results[0].stdout"
+          - "'isolated: 2-23' in _profiles.results[0].stdout"
+          - "'reserved: 0-1' in _profiles.results[0].stdout"
+          - "'count: 4' in _profiles.results[0].stdout"
+        quiet: true
+
+    - name: Assert the arm64 profile uses the aarch64 PerformanceProfile
+      ansible.builtin.assert:
+        that:
+          - "'node-tuning-operator/aarch64/PerformanceProfile-SetSelector.yaml' in _profiles.results[1].stdout"
+          - "'isolated: 4-71' in _profiles.results[1].stdout"
+          - "'topologyPolicy: none' in _profiles.results[1].stdout"
+          - "'enabled: false' in _profiles.results[1].stdout"
+        quiet: true
+
+    - name: Assert each spoke gets the extra-manifest list of its profile
+      ansible.builtin.assert:
+        that:
+          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator
+             | selectattr('namespace', 'equalto', 'node-a') | first)['files']
+            | select('search', '01-test.yaml') | list | length == 1
+          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator
+             | selectattr('namespace', 'equalto', 'node-d') | first)['files'] == ['extra-manifest/vm-only.yaml']
+          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator
+             | selectattr('namespace', 'equalto', 'node-e') | first)['files'] == ['extra-manifest/arm-only.yaml']
         quiet: true

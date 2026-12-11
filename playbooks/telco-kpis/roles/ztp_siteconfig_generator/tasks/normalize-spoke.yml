@@ -4,6 +4,8 @@
     that:
       - spoke_vaults[ztp_spoke] is defined
       - spoke_vaults[ztp_spoke].master0 is mapping
+      - spoke_vaults[ztp_spoke].masters is mapping
+      - spoke_vaults[ztp_spoke].nodes is mapping
     fail_msg: "No usable Vault data for {{ ztp_spoke }}"
     quiet: true
 
@@ -14,7 +16,7 @@
 
 - name: Collect each flat SR-IOV role
   ansible.builtin.set_fact:
-    _ztp_sriov: "{{ _ztp_sriov | combine({ item.key | regex_replace('^sriov_nics_', ''): item.value }) }}"
+    _ztp_sriov: "{{ _ztp_sriov | combine({item.key | regex_replace('^sriov_nics_', ''): item.value}) }}"
   loop: "{{ _ztp_sriov_flat }}"
   loop_control:
     label: "{{ item.key }}"
@@ -33,8 +35,21 @@
          | combine({'sriov_nics': (spoke_vaults[ztp_spoke].master0.sriov_nics | default(_ztp_sriov, true)),
                     'disabled_nics': _ztp_disabled}) }}
 
+- name: Normalize the node architecture to Installer naming
+  ansible.builtin.set_fact:
+    _ztp_arch: >-
+      {{ 'aarch64'
+         if (spoke_vaults[ztp_spoke].masters.arch | default('x86_64') | lower)
+            in ['arm64', 'aarch64']
+         else 'x86_64' }}
+
+- name: Build the normalized masters entry
+  ansible.builtin.set_fact:
+    _ztp_masters: "{{ spoke_vaults[ztp_spoke].masters | combine({'arch': _ztp_arch}) }}"
+
 - name: Store the normalized spoke entry
   ansible.builtin.set_fact:
     _ztp_normalized_vaults: >-
       {{ _ztp_normalized_vaults | combine({ ztp_spoke:
-           (spoke_vaults[ztp_spoke] | combine({'master0': _ztp_master0})) }) }}
+           (spoke_vaults[ztp_spoke] | combine({'master0': _ztp_master0,
+                                               'masters': _ztp_masters})) }) }}

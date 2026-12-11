@@ -49,7 +49,8 @@
             | selectattr('key', 'match', '^group-du-sno-(baseline|powersave|stdkernel|vm-x86|arm64)$') | list | length == 1
           - (item.stdout | from_yaml).spec.cpuArchitecture == spoke_vaults[item.item.spoke].masters.arch
           - (item.stdout | from_yaml).spec.nodes[0].cpuArchitecture == spoke_vaults[item.item.spoke].masters.arch
-          - "'ClusterAPI' in (item.stdout | from_yaml).spec.installConfigOverrides"
+          - "'ClusterAPI' in ((item.stdout | from_yaml).spec.installConfigOverrides | from_json).capabilities.additionalEnabledCapabilities"
+          - "'CompatibilityRequirements' in ((item.stdout | from_yaml).spec.installConfigOverrides | from_json).capabilities.additionalEnabledCapabilities"
           - (spoke_vaults[item.item.spoke].masters.arch != 'aarch64')
             or ((item.stdout | from_yaml).spec.nodes[0].extraAnnotations.InfraEnv['infraenv.agent-install.openshift.io/ironic-agent-image-override']
                 == spoke_vaults[item.item.spoke].master0.ironic_agent_image_override)

@@ -10,8 +10,8 @@ spec:
 {% set caps = ((masters.additional_enabled_capabilities | default('')).split(',') | map('trim') | select | list)
                 if masters.additional_enabled_capabilities is defined
                 else ['NodeTuning', 'OperatorLifecycleManager', 'Ingress'] %}
-{% if ocp_version is version('5.0', '>=') and 'ClusterAPI' not in caps %}
-{% set caps = caps + ['ClusterAPI'] %}
+{% if ocp_version is version('5.0', '>=') %}
+{% set caps = (caps + ['ClusterAPI', 'CompatibilityRequirements']) | unique %}
 {% endif %}
   installConfigOverrides: '{"capabilities":{"baselineCapabilitySet": "None", "additionalEnabledCapabilities": {{ caps | tojson }} }}'
   extraLabels:

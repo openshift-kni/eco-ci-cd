@@ -15,8 +15,16 @@ oran_registry_url: "disconnected.registry.local:5000"
 oran_postgres_image: "registry.redhat.io/rhel8/postgresql-15:latest"
 oran_postgres_image_mirrored: "{{ oran_registry_url }}/rhel8/postgresql-15:latest"
 
-oran_mock_smo_image: "quay.io/rh-ee-klaskosk/oran-mock-smo:latest"
-oran_mock_smo_image_mirrored: "{{ oran_registry_url }}/rh-ee-klaskosk/oran-mock-smo:latest"
+# The oran-mock-smo image tag follows the o-cloud-manager operator version
+# installed on the hub: the operator's CSV is named
+# o-cloud-manager.v<major>.<minor>.<patch> (e.g. o-cloud-manager.v5.0.1) and the
+# image is published as v<major>.<minor> (e.g. v5.0). Leave this empty to detect
+# the tag at runtime from that CSV (see tasks/setup_oran_mock_smo.yaml), falling
+# back to "latest" when no o-cloud-manager CSV is found. Override it, e.g. with
+# `--extra-vars oran_mock_smo_tag=v5.1`, to pin a specific tag.
+oran_mock_smo_tag: ""
+oran_mock_smo_image: "quay.io/rh-ee-klaskosk/oran-mock-smo:{{ oran_mock_smo_tag }}"
+oran_mock_smo_image_mirrored: "{{ oran_registry_url }}/rh-ee-klaskosk/oran-mock-smo:{{ oran_mock_smo_tag }}"
 
 # Namespace for the oran-o2ims operator. This is the same variable as in the
 # oran-o2ims-deploy role.

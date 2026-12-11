@@ -33,6 +33,12 @@
 #   oran_registry_url:      Override the disconnected mirror registry
 #                           (defaults to registry.<oran_hub_domain>:5000)
 #   oran_setup_firmware:      When true, download Dell firmware for oran_firmware_server_model (default: r750)
+#   oran_mock_smo_tag:      oran-mock-smo image tag. Defaults to the
+#                           o-cloud-manager operator version on the hub
+#                           (CSV o-cloud-manager.v<major>.<minor>.<patch> ->
+#                           v<major>.<minor>, e.g. o-cloud-manager.v5.0.1 ->
+#                           v5.0), or "latest" when no o-cloud-manager CSV is
+#                           found. Set it to pin a specific tag.
 #
 # What it does:
 #   1. Validates required variables are defined

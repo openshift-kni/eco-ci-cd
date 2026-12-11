@@ -1,3 +1,36 @@
+# The oran-mock-smo image tag follows the o-cloud-manager operator version
+# installed on the hub. Unless oran_mock_smo_tag is set (e.g. via --extra-vars),
+# derive it from the o-cloud-manager CSV in the oran-o2ims namespace:
+# o-cloud-manager.v<major>.<minor>.<patch> -> v<major>.<minor>. Fall back to
+# "latest" when no o-cloud-manager CSV is present yet.
+- name: Look up ClusterServiceVersions on the hub
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    namespace: "{{ oran_o2ims_deploy_namespace }}"
+    kubeconfig: "{{ oran_hub_kubeconfig }}"
+  register: oran_mock_smo_ocloud_csvs
+  when: oran_mock_smo_tag | default('') | length == 0
+
+- name: Set oran-mock-smo tag from the o-cloud-manager CSV version
+  ansible.builtin.set_fact:
+    oran_mock_smo_tag: >-
+      {{ (oran_mock_smo_csv_tags | community.general.version_sort | last)
+         if oran_mock_smo_csv_tags | length > 0 else 'latest' }}
+  vars:
+    oran_mock_smo_csv_tags: >-
+      {{ oran_mock_smo_ocloud_csvs.resources | default([])
+         | map(attribute='metadata.name')
+         | select('match', '^o-cloud-manager[.]v[0-9]+[.][0-9]+')
+         | map('regex_replace',
+                '^o-cloud-manager[.]v([0-9]+)[.]([0-9]+).*$', 'v\\1.\\2')
+         | list }}
+  when: oran_mock_smo_tag | default('') | length == 0
+
+- name: Show the oran-mock-smo image tag
+  ansible.builtin.debug:
+    msg: "Using oran-mock-smo tag '{{ oran_mock_smo_tag }}'"
+
 - name: Mirror oran-mock-smo image
   ansible.builtin.shell: |
     oc image mirror --registry-config /tmp/oran-pull-secret.json --insecure \

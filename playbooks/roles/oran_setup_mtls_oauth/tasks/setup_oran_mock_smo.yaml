@@ -15,15 +15,15 @@
 - name: Set oran-mock-smo tag from the o-cloud-manager CSV version
   ansible.builtin.set_fact:
     oran_mock_smo_tag: >-
-      {{ (oran_mock_smo_csv_tags | sort | last) if oran_mock_smo_csv_tags | length > 0
-         else 'latest' }}
+      {{ (oran_mock_smo_csv_tags | community.general.version_sort | last)
+         if oran_mock_smo_csv_tags | length > 0 else 'latest' }}
   vars:
     oran_mock_smo_csv_tags: >-
       {{ oran_mock_smo_ocloud_csvs.resources | default([])
          | map(attribute='metadata.name')
          | select('match', '^o-cloud-manager[.]v[0-9]+[.][0-9]+')
-         | map('regex_replace', '^o-cloud-manager[.]v', 'v')
-         | map('regex_replace', '[.][0-9]+$', '')
+         | map('regex_replace',
+                '^o-cloud-manager[.]v([0-9]+)[.]([0-9]+).*$', 'v\1.\2')
          | list }}
   when: oran_mock_smo_tag | default('') | length == 0
 

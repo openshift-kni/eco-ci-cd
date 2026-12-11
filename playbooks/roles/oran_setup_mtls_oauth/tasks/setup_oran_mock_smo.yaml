@@ -23,7 +23,7 @@
          | map(attribute='metadata.name')
          | select('match', '^o-cloud-manager[.]v[0-9]+[.][0-9]+')
          | map('regex_replace',
-                '^o-cloud-manager[.]v([0-9]+)[.]([0-9]+).*$', 'v\1.\2')
+                '^o-cloud-manager[.]v([0-9]+)[.]([0-9]+).*$', 'v\\1.\\2')
          | list }}
   when: oran_mock_smo_tag | default('') | length == 0
 

@@ -101,10 +101,11 @@
           - (_meta.results[0].stdout | from_yaml).ocp_version == ocp_version
           - (_meta.results[0].stdout | from_yaml).target.path == mol_out
           - (_meta.results[0].stdout | from_yaml).selections | length == mol_spoke_profiles | length
-          - (_meta.results[0].stdout | from_yaml).selections | map(attribute='path') | sort
-            == mol_spoke_profiles | map(attribute='spoke') | list | zip(mol_spoke_profiles | map(attribute='profile') | list)
-               | map('join', '/') | map('regex_replace', '^(.*)$', mol_out ~ '/' ~ ocp_version ~ '/\1') | sort
+          - item.path == mol_out ~ '/' ~ ocp_version ~ '/' ~ item.spoke ~ '/' ~ item.profile
         quiet: true
+      loop: "{{ (_meta.results[0].stdout | from_yaml).selections }}"
+      loop_control:
+        label: "{{ item.spoke }}"
 
     - name: Read each spoke metadata
       ansible.builtin.command:

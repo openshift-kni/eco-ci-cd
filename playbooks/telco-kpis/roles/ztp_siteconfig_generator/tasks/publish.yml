@@ -66,7 +66,14 @@
     msg:
       - "Generated branch: {{ target_repo_url }} @ {{ target_git_branch }}"
       - "Spokes: {{ spoke_profiles | map(attribute='spoke') | join(', ') }}"
-      - >-
-        Deploy with ZTP_GIT_REPO={{ target_repo_url }}
-        ZTP_GIT_BRANCH={{ target_git_branch }}
-        ZTP_CLUSTERS_PATH=clusterinstance ZTP_POLICIES_PATH=acmpolicygenerator
+      - "Profiles: {{ spoke_profiles | map(attribute='profile') | join(', ') }}"
+
+- name: Report the per-spoke deploy paths
+  ansible.builtin.debug:
+    msg: >-
+      {{ item.spoke }} ({{ item.profile }}):
+      ZTP_CLUSTERS_PATH={{ item.output_path }}/clusterinstance
+      ZTP_POLICIES_PATH={{ item.output_path }}/acmpolicygenerator
+  loop: "{{ ztp_selections }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"

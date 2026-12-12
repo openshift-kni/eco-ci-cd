@@ -20,7 +20,7 @@
 
     - name: Copy the fixture template tree
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/files/template/configs/ztp-site-config-templates"
+        src: "{{ playbook_dir }}/files/template/configs/ztp-site-configs"
         dest: "{{ mol_root }}/template-src/configs/"
         mode: preserve
 

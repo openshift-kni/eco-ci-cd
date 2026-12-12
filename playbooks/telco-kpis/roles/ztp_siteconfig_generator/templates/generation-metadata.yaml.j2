@@ -7,6 +7,10 @@ template:
   branch: "{{ template_repo_branch }}"
   path: "{{ ztp_template_path }}"
   commit: "{{ ztp_template_commit }}"
+target:
+  repo: "{{ target_repo_url }}"
+  branch: "{{ target_git_branch }}"
+  path: "{{ ztp_target_path if ztp_target_path | length > 0 else '.' }}"
 selections:
 {% for selection in spoke_profiles | sort(attribute='spoke') %}
   - spoke: "{{ selection.spoke }}"

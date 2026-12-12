@@ -8,6 +8,7 @@
 
   vars:
     mol_branch: molecule-generated
+    mol_out: kpi/ztp-site-configs
     mol_git: "git --git-dir={{ mol_root }}/target.git"
 
   tasks:
@@ -20,9 +21,9 @@
     - name: Assert the expected files are present and no Jinja remains
       ansible.builtin.assert:
         that:
-          - "'acmpolicygenerator/version_5.1/kustomization.yaml' in _tree.stdout_lines"
-          - "'clusterinstance/version_5.1/kustomization.yaml' in _tree.stdout_lines"
-          - "'generation-metadata.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/acmpolicygenerator/version_5.1/kustomization.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/clusterinstance/version_5.1/kustomization.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/generation-metadata.yaml' in _tree.stdout_lines"
           - _tree.stdout_lines | select('search', '\\.j2$') | list | length == 0
           - _tree.stdout_lines | select('search', 'source-crs/reference-crs/SriovNetwork.yaml') | list | length == 1
         fail_msg: "Generated tree is missing files or still contains .j2 sources"
@@ -30,7 +31,7 @@
     - name: Read the generated ClusterInstances
       ansible.builtin.command:
         argv: [git, "--git-dir={{ mol_root }}/target.git", show,
-               "{{ mol_branch }}:clusterinstance/version_5.1/{{ item.spoke }}-v51.yaml"]
+               "{{ mol_branch }}:{{ mol_out }}/clusterinstance/version_5.1/{{ item.spoke }}-v51.yaml"]
       register: _ci
       loop: "{{ mol_spoke_profiles }}"
       loop_control:
@@ -63,7 +64,7 @@
     - name: Read the generated per-spoke policies
       ansible.builtin.command:
         argv: [git, "--git-dir={{ mol_root }}/target.git", show,
-               "{{ mol_branch }}:acmpolicygenerator/version_5.1/{{ item.spoke }}-v51.yaml"]
+               "{{ mol_branch }}:{{ mol_out }}/acmpolicygenerator/version_5.1/{{ item.spoke }}-v51.yaml"]
       register: _pg
       loop: "{{ mol_spoke_profiles }}"
       loop_control:
@@ -89,14 +90,15 @@
         argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ item }}"]
       register: _meta
       loop:
-        - generation-metadata.yaml
-        - clusterinstance/kustomization.yaml
+        - "{{ mol_out }}/generation-metadata.yaml"
+        - "{{ mol_out }}/clusterinstance/kustomization.yaml"
       changed_when: false
 
     - name: Assert the metadata records the selections and the version is selected
       ansible.builtin.assert:
         that:
           - (_meta.results[0].stdout | from_yaml).ocp_version == ocp_version
+          - (_meta.results[0].stdout | from_yaml).target.path == mol_out
           - (_meta.results[0].stdout | from_yaml).selections | length == mol_spoke_profiles | length
           - (_meta.results[1].stdout | from_yaml).resources == ['version_' ~ ocp_version]
         quiet: true
@@ -106,9 +108,9 @@
         argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ item }}"]
       register: _profiles
       loop:
-        - acmpolicygenerator/version_5.1/ran-group-du-sno-vm-x86.yaml
-        - acmpolicygenerator/version_5.1/ran-group-du-sno-arm64.yaml
-        - clusterinstance/version_5.1/kustomization.yaml
+        - "{{ mol_out }}/acmpolicygenerator/version_5.1/ran-group-du-sno-vm-x86.yaml"
+        - "{{ mol_out }}/acmpolicygenerator/version_5.1/ran-group-du-sno-arm64.yaml"
+        - "{{ mol_out }}/clusterinstance/version_5.1/kustomization.yaml"
       changed_when: false
 
     - name: Assert the vm-x86 profile uses the VM NUMA/CPU shape

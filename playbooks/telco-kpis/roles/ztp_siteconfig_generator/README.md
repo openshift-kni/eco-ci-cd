@@ -2,7 +2,7 @@
 
 Render concrete ZTP site configs from a shared template branch (the
 `ztp-site-configs-templates` branch of the site config templates repository,
-directory `configs/ztp-site-config-templates/`) and publish them as a new
+directory `configs/ztp-site-configs/templates/`) and publish them as a new
 branch.
 
 ## Inputs (extra vars)

@@ -29,9 +29,30 @@
     ztp_version_dir: "version_{{ ocp_version }}"
     ztp_short_version: "v{{ ocp_version | replace('.', '') }}"
     ztp_template_path: "{{ template_repo_path | default(ztp_template_repo_path) }}"
+    ztp_target_path: "{{ ztp_target_repo_path | regex_replace('^/+', '') | regex_replace('/+$', '') }}"
     ztp_nic_names_np: "{{ ocp_version is version('5.0', '>=') }}"
     ztp_repo: "{{ ztp_work_root }}/repo"
     ztp_staging: "{{ ztp_work_root }}/staging"
+
+# The generated tree lives under TARGET_GIT_PATH in the target branch. Kept in
+# a separate task: values in one set_fact are evaluated before the facts are set.
+- name: Derive the output root under the target path
+  ansible.builtin.set_fact:
+    ztp_out_root: >-
+      {{ ztp_staging if ztp_target_path | length == 0
+         else ztp_staging ~ '/' ~ ztp_target_path }}
+
+- name: Assert the target path is a safe relative path
+  ansible.builtin.assert:
+    that:
+      - ztp_target_path | length == 0
+        or ztp_target_path is match('^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$')
+      - "'..' not in ztp_target_path.split('/')"
+    fail_msg: >-
+      Invalid target path '{{ ztp_target_repo_path }}'. Use a relative path
+      inside the target repository (for example kpi/ztp-site-configs); an empty
+      value writes the tree at the branch root.
+    quiet: true
 
 - name: Assert each selection has a valid profile and appears once
   ansible.builtin.assert:

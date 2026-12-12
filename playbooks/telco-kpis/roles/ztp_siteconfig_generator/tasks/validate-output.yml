@@ -1,7 +1,7 @@
 ---
 - name: Find the rendered YAML files
   ansible.builtin.find:
-    paths: "{{ ztp_staging }}"
+    paths: "{{ ztp_out_root }}"
     patterns: '*.yaml'
     recurse: true
   register: _ztp_yaml
@@ -24,7 +24,7 @@
   ansible.builtin.set_fact:
     ztp_cluster_instances: >-
       {{ ztp_cluster_instances | combine({ item.spoke:
-           (lookup('file', ztp_staging ~ '/clusterinstance/' ~ ztp_version_dir ~ '/'
+           (lookup('file', ztp_out_root ~ '/clusterinstance/' ~ ztp_version_dir ~ '/'
                    ~ item.spoke ~ '-' ~ ztp_short_version ~ '.yaml') | from_yaml) }) }}
   loop: "{{ spoke_profiles }}"
   loop_control:
@@ -60,7 +60,7 @@
 - name: Assert the top-level kustomizations select the requested version
   ansible.builtin.assert:
     that:
-      - (lookup('file', ztp_staging ~ '/' ~ item ~ '/kustomization.yaml') | from_yaml).resources == ['version_' ~ ocp_version]
+      - (lookup('file', ztp_out_root ~ '/' ~ item ~ '/kustomization.yaml') | from_yaml).resources == ['version_' ~ ocp_version]
     fail_msg: "{{ item }}/kustomization.yaml does not select version_{{ ocp_version }}"
     quiet: true
   loop:
@@ -69,8 +69,8 @@
 
 - name: Read the version-level kustomizations
   ansible.builtin.set_fact:
-    _ztp_acm_k: "{{ lookup('file', ztp_staging ~ '/acmpolicygenerator/' ~ ztp_version_dir ~ '/kustomization.yaml') | from_yaml }}"
-    _ztp_ci_k: "{{ lookup('file', ztp_staging ~ '/clusterinstance/' ~ ztp_version_dir ~ '/kustomization.yaml') | from_yaml }}"
+    _ztp_acm_k: "{{ lookup('file', ztp_out_root ~ '/acmpolicygenerator/' ~ ztp_version_dir ~ '/kustomization.yaml') | from_yaml }}"
+    _ztp_ci_k: "{{ lookup('file', ztp_out_root ~ '/clusterinstance/' ~ ztp_version_dir ~ '/kustomization.yaml') | from_yaml }}"
 
 - name: Build the referenced-file list
   ansible.builtin.set_fact:
@@ -83,7 +83,7 @@
 
 - name: Assert every kustomization reference exists
   ansible.builtin.stat:
-    path: "{{ ztp_staging }}/{{ item }}"
+    path: "{{ ztp_out_root }}/{{ item }}"
   register: _ztp_ref_stat
   failed_when: not _ztp_ref_stat.stat.exists
   loop: "{{ _ztp_refs }}"
@@ -101,14 +101,14 @@
 
 - name: Assert every referenced source CR exists
   ansible.builtin.stat:
-    path: "{{ ztp_staging }}/acmpolicygenerator/{{ ztp_version_dir }}/{{ item }}"
+    path: "{{ ztp_out_root }}/acmpolicygenerator/{{ ztp_version_dir }}/{{ item }}"
   register: _ztp_source_stat
   failed_when: not _ztp_source_stat.stat.exists
   loop: "{{ _ztp_source_refs | map('trim') | unique }}"
 
 - name: Check the version's static files
   ansible.builtin.stat:
-    path: "{{ ztp_staging }}/acmpolicygenerator/{{ ztp_version_dir }}/{{ item }}"
+    path: "{{ ztp_out_root }}/acmpolicygenerator/{{ ztp_version_dir }}/{{ item }}"
   register: _ztp_static
   loop:
     - schema.openapi
@@ -125,7 +125,7 @@
 
 - name: Assert no Jinja sources remain in the output
   ansible.builtin.find:
-    paths: "{{ ztp_staging }}"
+    paths: "{{ ztp_out_root }}"
     patterns: '*.j2'
     recurse: true
   register: _ztp_j2

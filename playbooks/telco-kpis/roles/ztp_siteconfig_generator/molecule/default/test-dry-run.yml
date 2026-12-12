@@ -17,7 +17,7 @@
 
     - name: Check the preview metadata
       ansible.builtin.stat:
-        path: "{{ mol_root }}/artifacts/ztp-siteconfig-preview/kpi/ztp-site-configs/generation-metadata.yaml"
+        path: "{{ mol_root }}/artifacts/ztp-siteconfig-preview/ztp-site-configs/generation-metadata.yaml"
       register: _preview
 
     - name: Assert the preview exists and the branch was not pushed

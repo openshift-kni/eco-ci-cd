@@ -15,7 +15,7 @@ branch.
 | `ssh_public_key` | node SSH public key; read once from `ansible/ansible_group_all` (a spoke's own `masters.ssh_public_key` wins if present) |
 | `spoke_dns` | `{spoke: "<hub bastion IP used as DNS>"}` — `HUB_CLUSTER`'s bastion if selected, else the spoke's default hub |
 | `template_repo_url`, `template_repo_branch`, `template_repo_path` | template location |
-| `target_repo_url`, `target_git_branch`, `target_repo_path` | where to push; each spoke is written under `<target_repo_path>/<ocp_version>/<spoke>/<profile>/` (default `kpi/ztp-site-configs`) |
+| `target_repo_url`, `target_git_branch`, `target_repo_path` | where to push; each spoke is written under `<target_repo_path>/<ocp_version>/<spoke>/<profile>/` (default `ztp-site-configs`) |
 | `git_repo_token` | GitLab token; not needed when both URLs are `file://`/local |
 | `git_ssl_verify` | verify the GitLab TLS certificate (default false: the image lacks the corporate CA) |
 | `dry_run` | render + validate + archive a preview, never push |
@@ -44,7 +44,7 @@ them into `sriov_nics` / list form before validation and rendering
    plus a top-level summary.
 5. Push a new orphan branch, or archive `ztp-siteconfig-preview/` on dry-run.
 
-Output layout (`<target_repo_path>` defaults to `kpi/ztp-site-configs`):
+Output layout (`<target_repo_path>` defaults to `ztp-site-configs`):
 
 ```
 <target_repo_path>/<ocp_version>/<spoke>/<profile>/

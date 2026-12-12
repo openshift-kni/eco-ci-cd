@@ -186,7 +186,7 @@ template_repo_url: "file://{{ mol_root }}/template-src"
 template_repo_branch: ztp-site-configs-templates
 template_repo_path: configs/ztp-site-configs/templates
 target_repo_url: "file://{{ mol_root }}/target.git"
-target_repo_path: kpi/ztp-site-configs
+target_repo_path: ztp-site-configs
 git_repo_token: ""
 overwrite_branch: true
 artifact_dir: "{{ mol_root }}/artifacts"

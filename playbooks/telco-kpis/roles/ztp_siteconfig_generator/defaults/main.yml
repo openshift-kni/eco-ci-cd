@@ -15,7 +15,7 @@ ztp_profile_manifest_class:
 ztp_template_repo_path: "configs/ztp-site-configs/templates"
 # Subdirectory in the target repository where the generated tree is written.
 # Empty means the branch root.
-ztp_target_repo_path: "{{ target_repo_path | default('kpi/ztp-site-configs') }}"
+ztp_target_repo_path: "{{ target_repo_path | default('ztp-site-configs') }}"
 
 ztp_work_root: "/tmp/ztp-siteconfig-gen-{{ ansible_date_time.epoch | default('run') }}"
 ztp_git_user_name: "ZTP siteconfig generator"

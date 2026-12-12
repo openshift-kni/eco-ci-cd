@@ -50,7 +50,7 @@
       - "'..' not in ztp_target_path.split('/')"
     fail_msg: >-
       Invalid target path '{{ ztp_target_repo_path }}'. Use a relative path
-      inside the target repository (for example kpi/ztp-site-configs); an empty
+      inside the target repository (for example ztp-site-configs); an empty
       value writes the tree at the branch root.
     quiet: true
 

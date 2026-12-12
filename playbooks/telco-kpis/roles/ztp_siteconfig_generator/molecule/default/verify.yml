@@ -8,7 +8,7 @@
 
   vars:
     mol_branch: molecule-generated
-    mol_out: kpi/ztp-site-configs
+    mol_out: ztp-site-configs
     mol_git: "git --git-dir={{ mol_root }}/target.git"
 
   tasks:

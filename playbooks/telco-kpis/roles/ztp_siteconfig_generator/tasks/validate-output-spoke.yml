@@ -1,0 +1,137 @@
+---
+# Validate one spoke's self-contained output tree
+# (<TARGET_GIT_PATH>/<ocp_version>/<spoke>/<profile>).
+- name: Initialise the source reference accumulator
+  ansible.builtin.set_fact:
+    _ztp_source_refs: []
+
+- name: Find the rendered YAML files for the spoke
+  ansible.builtin.find:
+    paths: "{{ ztp_sel.out_root }}"
+    patterns: '*.yaml'
+    recurse: true
+  register: _ztp_yaml
+
+- name: Assert every rendered file is valid YAML
+  ansible.builtin.assert:
+    that:
+      - (lookup('file', item.path) | from_yaml_all | list) is sequence
+    fail_msg: "Invalid YAML in {{ item.path }}"
+    quiet: true
+  loop: "{{ _ztp_yaml.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+- name: Parse the rendered ClusterInstance
+  ansible.builtin.set_fact:
+    _ztp_ci: >-
+      {{ lookup('file', ztp_sel.out_root ~ '/clusterinstance/' ~ ztp_version_dir ~ '/'
+                 ~ ztp_sel.spoke ~ '-' ~ ztp_short_version ~ '.yaml') | from_yaml }}
+  no_log: true
+
+- name: Assert the ClusterInstance matches its selection and labels
+  ansible.builtin.assert:
+    that:
+      - _ztp_ci.spec.clusterName == ztp_sel.spoke
+      - _ztp_ci.spec.clusterImageSetNameRef == ocp_version
+      - _ztp_ci.spec.extraLabels.ManagedCluster.sites == ztp_sel.spoke
+      - _ztp_ci.spec.extraLabels.ManagedCluster['group-du-sno'] == ''
+      - _ztp_ci.spec.extraLabels.ManagedCluster['group-du-sno-' ~ ztp_sel.profile] == ''
+      - _ztp_ci.spec.extraLabels.ManagedCluster | dict2items
+        | selectattr('key', 'match', '^group-du-sno-(baseline|powersave|stdkernel|vm-x86|arm64)$') | list | length == 1
+      - _ztp_ci.spec.cpuArchitecture == _ztp_normalized_vaults[ztp_sel.spoke].masters.arch
+      - _ztp_ci.spec.nodes[0].cpuArchitecture == _ztp_normalized_vaults[ztp_sel.spoke].masters.arch
+      - (_ztp_normalized_vaults[ztp_sel.spoke].masters.arch != 'aarch64')
+        or (_ztp_ci.spec.nodes[0].extraAnnotations.InfraEnv['infraenv.agent-install.openshift.io/ironic-agent-image-override']
+            == _ztp_normalized_vaults[ztp_sel.spoke].master0.ironic_agent_image_override)
+      - _ztp_ci.spec.nodes[0].hostName ==
+        (_ztp_normalized_vaults[ztp_sel.spoke].master0.cluster_hostname
+         | default(_ztp_normalized_vaults[ztp_sel.spoke].master0.hostname))
+      - _ztp_ci.spec.nodes[0].bmcAddress == _ztp_normalized_vaults[ztp_sel.spoke].master0.bmc_address
+      - _ztp_ci.spec.nodes[0].bootMACAddress == _ztp_normalized_vaults[ztp_sel.spoke].master0.boot_mac_address
+    fail_msg: "Rendered ClusterInstance for {{ ztp_sel.spoke }} is inconsistent"
+    quiet: true
+
+- name: Assert the top-level kustomizations select the requested version
+  ansible.builtin.assert:
+    that:
+      - (lookup('file', ztp_sel.out_root ~ '/' ~ item ~ '/kustomization.yaml') | from_yaml).resources == ['version_' ~ ocp_version]
+    fail_msg: "{{ item }}/kustomization.yaml does not select version_{{ ocp_version }}"
+    quiet: true
+  loop:
+    - acmpolicygenerator
+    - clusterinstance
+
+- name: Read the version-level kustomizations
+  ansible.builtin.set_fact:
+    _ztp_acm_k: "{{ lookup('file', ztp_sel.out_root ~ '/acmpolicygenerator/' ~ ztp_version_dir ~ '/kustomization.yaml') | from_yaml }}"
+    _ztp_ci_k: "{{ lookup('file', ztp_sel.out_root ~ '/clusterinstance/' ~ ztp_version_dir ~ '/kustomization.yaml') | from_yaml }}"
+
+- name: Assert the kustomizations reference only this spoke
+  ansible.builtin.assert:
+    that:
+      - _ztp_acm_k.resources is defined
+      - (_ztp_acm_k.generators | select('search', '^' ~ ztp_sel.spoke ~ '-') | list | length) == 1
+      - (_ztp_ci_k.resources | select('search', '^' ~ ztp_sel.spoke ~ '-') | list | length) == 1
+      - (_ztp_ci_k.configMapGenerator | selectattr('namespace', 'equalto', ztp_sel.spoke) | list | length) == 1
+    fail_msg: "{{ ztp_sel.spoke }} kustomizations do not reference exactly its own manifests"
+    quiet: true
+
+- name: Build the referenced-file list
+  ansible.builtin.set_fact:
+    _ztp_refs: >-
+      {{ (_ztp_acm_k.generators | default([]) | map('regex_replace', '^(.*)$', 'acmpolicygenerator/' ~ ztp_version_dir ~ '/\1') | list)
+         + (_ztp_acm_k.resources | default([]) | map('regex_replace', '^(.*)$', 'acmpolicygenerator/' ~ ztp_version_dir ~ '/\1') | list)
+         + (_ztp_ci_k.resources | default([]) | map('regex_replace', '^(.*)$', 'clusterinstance/' ~ ztp_version_dir ~ '/\1') | list)
+         + (_ztp_ci_k.configMapGenerator | default([]) | map(attribute='files') | flatten | list
+            | map('regex_replace', '^(.*)$', 'clusterinstance/' ~ ztp_version_dir ~ '/\1') | list) }}
+
+- name: Assert every kustomization reference exists
+  ansible.builtin.stat:
+    path: "{{ ztp_sel.out_root }}/{{ item }}"
+  register: _ztp_ref_stat
+  failed_when: not _ztp_ref_stat.stat.exists
+  loop: "{{ _ztp_refs }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: Collect the source-crs paths referenced by the policies
+  ansible.builtin.set_fact:
+    _ztp_source_refs: >-
+      {{ _ztp_source_refs | default([])
+         + (lookup('file', item.path) | regex_findall('path: (source-crs/[^ ]+)')) }}
+  loop: "{{ _ztp_yaml.files | selectattr('path', 'search', 'acmpolicygenerator/') | list }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+- name: Assert every referenced source CR exists
+  ansible.builtin.stat:
+    path: "{{ ztp_sel.out_root }}/acmpolicygenerator/{{ ztp_version_dir }}/{{ item }}"
+  register: _ztp_source_stat
+  failed_when: not _ztp_source_stat.stat.exists
+  loop: "{{ _ztp_source_refs | map('trim') | unique }}"
+
+- name: Check the version's static files
+  ansible.builtin.stat:
+    path: "{{ ztp_sel.out_root }}/acmpolicygenerator/{{ ztp_version_dir }}/{{ item }}"
+  register: _ztp_static
+  loop:
+    - schema.openapi
+    - source-crs/reference-crs
+    - source-crs/optional-extra-manifest
+  loop_control:
+    label: "{{ item }}"
+
+- name: Assert the version's static files are present
+  ansible.builtin.assert:
+    that:
+      - _ztp_static.results | selectattr('stat.exists', 'equalto', false) | list | length == 0
+    fail_msg: "{{ ztp_sel.spoke }} is missing schema.openapi or the source-crs trees"
+
+- name: Assert the spoke metadata records its output path
+  ansible.builtin.assert:
+    that:
+      - (lookup('file', ztp_sel.out_root ~ '/generation-metadata.yaml') | from_yaml).target.path == ztp_sel.output_path
+      - (lookup('file', ztp_sel.out_root ~ '/generation-metadata.yaml') | from_yaml).selections | length == 1
+    fail_msg: "{{ ztp_sel.spoke }} generation-metadata.yaml is inconsistent"
+    quiet: true

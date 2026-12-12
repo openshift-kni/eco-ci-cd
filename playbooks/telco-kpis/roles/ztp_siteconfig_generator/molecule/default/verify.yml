@@ -18,27 +18,29 @@
       register: _tree
       changed_when: false
 
-    - name: Assert the expected files are present and no Jinja remains
+    - name: Assert the expected per-spoke files are present and no Jinja remains
       ansible.builtin.assert:
         that:
-          - "'{{ mol_out }}/acmpolicygenerator/version_5.1/kustomization.yaml' in _tree.stdout_lines"
-          - "'{{ mol_out }}/clusterinstance/version_5.1/kustomization.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/5.1/node-a/baseline/acmpolicygenerator/version_5.1/kustomization.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/5.1/node-a/baseline/clusterinstance/version_5.1/kustomization.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/5.1/node-d/vm-x86/clusterinstance/version_5.1/node-d-v51.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/5.1/node-e/arm64/clusterinstance/version_5.1/node-e-v51.yaml' in _tree.stdout_lines"
           - "'{{ mol_out }}/generation-metadata.yaml' in _tree.stdout_lines"
           - _tree.stdout_lines | select('search', '\\.j2$') | list | length == 0
-          - _tree.stdout_lines | select('search', 'source-crs/reference-crs/SriovNetwork.yaml') | list | length == 1
+          - _tree.stdout_lines | select('search', 'source-crs/reference-crs/SriovNetwork.yaml') | list | length == mol_spoke_profiles | length
         fail_msg: "Generated tree is missing files or still contains .j2 sources"
 
     - name: Read the generated ClusterInstances
       ansible.builtin.command:
         argv: [git, "--git-dir={{ mol_root }}/target.git", show,
-               "{{ mol_branch }}:{{ mol_out }}/clusterinstance/version_5.1/{{ item.spoke }}-v51.yaml"]
+               "{{ mol_branch }}:{{ mol_out }}/{{ ocp_version }}/{{ item.spoke }}/{{ item.profile }}/clusterinstance/version_5.1/{{ item.spoke }}-v51.yaml"]
       register: _ci
       loop: "{{ mol_spoke_profiles }}"
       loop_control:
         label: "{{ item.spoke }}"
       changed_when: false
 
-    - name: Assert labels, profile and DNS per spoke
+    - name: Assert labels, profile, capabilities and arch per spoke
       ansible.builtin.assert:
         that:
           - (item.stdout | from_yaml).spec.clusterName == item.item.spoke
@@ -64,7 +66,7 @@
     - name: Read the generated per-spoke policies
       ansible.builtin.command:
         argv: [git, "--git-dir={{ mol_root }}/target.git", show,
-               "{{ mol_branch }}:{{ mol_out }}/acmpolicygenerator/version_5.1/{{ item.spoke }}-v51.yaml"]
+               "{{ mol_branch }}:{{ mol_out }}/{{ ocp_version }}/{{ item.spoke }}/{{ item.profile }}/acmpolicygenerator/version_5.1/{{ item.spoke }}-v51.yaml"]
       register: _pg
       loop: "{{ mol_spoke_profiles }}"
       loop_control:
@@ -85,32 +87,56 @@
       loop_control:
         label: "{{ item.item.spoke }}"
 
-    - name: Read the metadata and the top-level kustomization
+    - name: Read the top-level summary and each spoke metadata
       ansible.builtin.command:
         argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ item }}"]
       register: _meta
       loop:
         - "{{ mol_out }}/generation-metadata.yaml"
-        - "{{ mol_out }}/clusterinstance/kustomization.yaml"
       changed_when: false
 
-    - name: Assert the metadata records the selections and the version is selected
+    - name: Assert the summary metadata records every selection path
       ansible.builtin.assert:
         that:
           - (_meta.results[0].stdout | from_yaml).ocp_version == ocp_version
           - (_meta.results[0].stdout | from_yaml).target.path == mol_out
           - (_meta.results[0].stdout | from_yaml).selections | length == mol_spoke_profiles | length
-          - (_meta.results[1].stdout | from_yaml).resources == ['version_' ~ ocp_version]
+          - (_meta.results[0].stdout | from_yaml).selections | map(attribute='path') | sort
+            == mol_spoke_profiles | map(attribute='spoke') | list | zip(mol_spoke_profiles | map(attribute='profile') | list)
+               | map('join', '/') | map('regex_replace', '^(.*)$', mol_out ~ '/' ~ ocp_version ~ '/\1') | sort
         quiet: true
 
-    - name: Read the generated profile policies and the per-spoke manifest lists
+    - name: Read each spoke metadata
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show,
+               "{{ mol_branch }}:{{ mol_out }}/{{ ocp_version }}/{{ item.spoke }}/{{ item.profile }}/generation-metadata.yaml"]
+      register: _spoke_meta
+      loop: "{{ mol_spoke_profiles }}"
+      loop_control:
+        label: "{{ item.spoke }}"
+      changed_when: false
+
+    - name: Assert each spoke metadata records its own path
+      ansible.builtin.assert:
+        that:
+          - (item.stdout | from_yaml).target.path == mol_out ~ '/' ~ ocp_version ~ '/' ~ item.item.spoke ~ '/' ~ item.item.profile
+          - (item.stdout | from_yaml).selections | length == 1
+          - (item.stdout | from_yaml).selections[0].spoke == item.item.spoke
+        quiet: true
+      loop: "{{ _spoke_meta.results }}"
+      loop_control:
+        label: "{{ item.item.spoke }}"
+
+    - name: Read the score profile policies and the per-spoke kustomizations
       ansible.builtin.command:
         argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ item }}"]
       register: _profiles
       loop:
-        - "{{ mol_out }}/acmpolicygenerator/version_5.1/ran-group-du-sno-vm-x86.yaml"
-        - "{{ mol_out }}/acmpolicygenerator/version_5.1/ran-group-du-sno-arm64.yaml"
-        - "{{ mol_out }}/clusterinstance/version_5.1/kustomization.yaml"
+        - "{{ mol_out }}/5.1/node-d/vm-x86/acmpolicygenerator/version_5.1/ran-group-du-sno-vm-x86.yaml"
+        - "{{ mol_out }}/5.1/node-e/arm64/acmpolicygenerator/version_5.1/ran-group-du-sno-arm64.yaml"
+        - "{{ mol_out }}/5.1/node-a/baseline/clusterinstance/version_5.1/kustomization.yaml"
+        - "{{ mol_out }}/5.1/node-d/vm-x86/clusterinstance/version_5.1/kustomization.yaml"
+        - "{{ mol_out }}/5.1/node-e/arm64/clusterinstance/version_5.1/kustomization.yaml"
       changed_when: false
 
     - name: Assert the vm-x86 profile uses the VM NUMA/CPU shape
@@ -131,14 +157,17 @@
           - "'enabled: false' in _profiles.results[1].stdout"
         quiet: true
 
-    - name: Assert each spoke gets the extra-manifest list of its profile
+    - name: Assert each spoke kustomization contains only its own entry and profile manifests
       ansible.builtin.assert:
         that:
-          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator
-             | selectattr('namespace', 'equalto', 'node-a') | first)['files']
+          - (_profiles.results[2].stdout | from_yaml).configMapGenerator | length == 1
+          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator | first)['namespace'] == 'node-a'
+          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator | first)['files']
             | select('search', '01-test.yaml') | list | length == 1
-          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator
-             | selectattr('namespace', 'equalto', 'node-d') | first)['files'] == ['extra-manifest/vm-only.yaml']
-          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator
-             | selectattr('namespace', 'equalto', 'node-e') | first)['files'] == ['extra-manifest/arm-only.yaml']
+          - (_profiles.results[3].stdout | from_yaml).configMapGenerator | length == 1
+          - ((_profiles.results[3].stdout | from_yaml).configMapGenerator | first)['namespace'] == 'node-d'
+          - ((_profiles.results[3].stdout | from_yaml).configMapGenerator | first)['files'] == ['extra-manifest/vm-only.yaml']
+          - (_profiles.results[4].stdout | from_yaml).configMapGenerator | length == 1
+          - ((_profiles.results[4].stdout | from_yaml).configMapGenerator | first)['namespace'] == 'node-e'
+          - ((_profiles.results[4].stdout | from_yaml).configMapGenerator | first)['files'] == ['extra-manifest/arm-only.yaml']
         quiet: true

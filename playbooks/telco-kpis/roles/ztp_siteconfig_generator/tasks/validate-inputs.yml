@@ -165,12 +165,31 @@
   loop_control:
     label: "{{ item.spoke }}:{{ item.profile }}"
 
-- name: Build the render job list
+- name: Assert the spoke and profile are safe path components
+  ansible.builtin.assert:
+    that:
+      - item.spoke is match('^[A-Za-z0-9._-]+$')
+      - item.profile is match('^[A-Za-z0-9._-]+$')
+    fail_msg: >-
+      Invalid selection {{ item }}: spoke and profile are used as directory
+      names and may contain only letters, digits, dot, underscore and dash.
+    quiet: true
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"
+
+# One tree per spoke/profile, under <TARGET_GIT_PATH>/<ocp_version>/<spoke>/<profile>.
+- name: Initialise the per-spoke selection list
   ansible.builtin.set_fact:
-    ztp_render_jobs: >-
-      {{ (spoke_profiles
-          | map('combine', {'tree': 'acmpolicygenerator', 'src': 'acmpolicygenerator.yaml.j2'})
-          | list)
-         + (spoke_profiles
-            | map('combine', {'tree': 'clusterinstance', 'src': 'clusterinstance.yaml.j2'})
-            | list) }}
+    ztp_selections: []
+
+- name: Build the per-spoke output selections
+  ansible.builtin.set_fact:
+    ztp_selections: >-
+      {{ ztp_selections + [ item | combine({
+           'output_path': ((ztp_target_path ~ '/') if ztp_target_path | length > 0 else '')
+                          ~ ocp_version ~ '/' ~ item.spoke ~ '/' ~ item.profile,
+           'out_root': ztp_out_root ~ '/' ~ ocp_version ~ '/' ~ item.spoke ~ '/' ~ item.profile }) ] }}
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"

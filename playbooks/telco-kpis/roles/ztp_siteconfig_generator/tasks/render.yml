@@ -54,91 +54,12 @@
       Add the version tree or choose another OCP version.
     quiet: true
 
-- name: Copy the selected version trees into staging
-  ansible.builtin.copy:
-    src: "{{ ztp_repo }}/{{ ztp_template_path }}/{{ item }}/{{ ztp_version_dir }}/"
-    dest: "{{ ztp_out_root }}/{{ item }}/{{ ztp_version_dir }}/"
-    remote_src: true
-    mode: preserve
-  loop:
-    - acmpolicygenerator
-    - clusterinstance
-
-- name: Read the extra-manifest file lists
-  ansible.builtin.set_fact:
-    _ztp_manifest_lists:
-      default: >-
-        {{ lookup('file', ztp_out_root ~ '/clusterinstance/' ~ ztp_version_dir ~ '/manifest-files.txt')
-           .splitlines() | map('trim') | select | list }}
-      vm: >-
-        {{ lookup('file', ztp_out_root ~ '/clusterinstance/' ~ ztp_version_dir ~ '/manifest-files-vm.txt')
-           .splitlines() | map('trim') | select | list }}
-      arm64: >-
-        {{ lookup('file', ztp_out_root ~ '/clusterinstance/' ~ ztp_version_dir ~ '/manifest-files-arm64.txt')
-           .splitlines() | map('trim') | select | list }}
-
-- name: Select the extra-manifest list for each spoke
-  ansible.builtin.set_fact:
-    ztp_manifest_files: >-
-      {{ ztp_manifest_files | default({})
-         | combine({ item.spoke:
-             _ztp_manifest_lists[ztp_profile_manifest_class.get(item.profile, 'default')] }) }}
-  loop: "{{ spoke_profiles }}"
+- name: Render each selected spoke into its own output tree
+  ansible.builtin.include_tasks: render-spoke.yml
+  loop: "{{ ztp_selections }}"
   loop_control:
-    label: "{{ item.spoke }}:{{ item.profile }}"
-
-- name: Drop the template-only file lists from the output
-  ansible.builtin.file:
-    path: "{{ ztp_out_root }}/clusterinstance/{{ ztp_version_dir }}/{{ item }}"
-    state: absent
-  loop:
-    - manifest-files.txt
-    - manifest-files-vm.txt
-    - manifest-files-arm64.txt
-
-- name: Render the top-level kustomizations
-  ansible.builtin.template:
-    src: "{{ ztp_repo }}/{{ ztp_template_path }}/{{ item }}/kustomization.yaml.j2"
-    dest: "{{ ztp_out_root }}/{{ item }}/kustomization.yaml"
-    mode: '0644'
-  loop:
-    - acmpolicygenerator
-    - clusterinstance
-
-- name: Render the version-level kustomizations
-  ansible.builtin.template:
-    src: "{{ ztp_out_root }}/{{ item }}/{{ ztp_version_dir }}/kustomization.yaml.j2"
-    dest: "{{ ztp_out_root }}/{{ item }}/{{ ztp_version_dir }}/kustomization.yaml"
-    mode: '0644'
-  loop:
-    - acmpolicygenerator
-    - clusterinstance
-  vars:
-    spokes: "{{ ztp_spokes }}"
-    ocp_version_short: "{{ ztp_short_version }}"
-    manifest_files: "{{ ztp_manifest_files }}"
-
-- name: Render the per-spoke manifests
-  ansible.builtin.template:
-    src: "{{ ztp_repo }}/{{ ztp_template_path }}/{{ item.tree }}/{{ ztp_version_dir }}/{{ item.src }}"
-    dest: "{{ ztp_out_root }}/{{ item.tree }}/{{ ztp_version_dir }}/{{ item.spoke }}-{{ ztp_short_version }}.yaml"
-    mode: '0644'
-  loop: "{{ ztp_render_jobs }}"
-  loop_control:
-    label: "{{ item.spoke }} {{ item.tree }}"
-  vars:
-    spoke: "{{ item.spoke }}"
-    profile: "{{ item.profile }}"
-    ocp_version_short: "{{ ztp_short_version }}"
-    master0: "{{ _ztp_normalized_vaults[item.spoke].master0 }}"
-    masters: >-
-      {{ _ztp_normalized_vaults[item.spoke].masters
-         if (_ztp_normalized_vaults[item.spoke].masters.ssh_public_key | default('')) | length > 0
-         else (_ztp_normalized_vaults[item.spoke].masters | combine({'ssh_public_key': ssh_public_key})) }}
-    nodes: "{{ _ztp_normalized_vaults[item.spoke].nodes }}"
-    dns_server: "{{ spoke_dns[item.spoke] }}"
-    nic_names_np: "{{ ztp_nic_names_np or (_ztp_normalized_vaults[item.spoke].master0.nic_names_preserve | default(false)) }}"
-    nic_name_overrides: "{{ _ztp_normalized_vaults[item.spoke].master0.nic_name_overrides | default({}) }}"
+    loop_var: ztp_sel
+    label: "{{ ztp_sel.spoke }}:{{ ztp_sel.profile }}"
 
 - name: Find leftover Jinja sources
   ansible.builtin.find:
@@ -155,10 +76,12 @@
   loop_control:
     label: "{{ item.path | basename }}"
 
-- name: Write generation metadata
+- name: Write the generation summary metadata
   ansible.builtin.template:
     src: generation-metadata.yaml.j2
     dest: "{{ ztp_out_root }}/generation-metadata.yaml"
     mode: '0644'
   vars:
     ztp_template_commit: "{{ _ztp_template_commit.stdout | trim }}"
+    ztp_metadata_selections: "{{ ztp_selections }}"
+    ztp_metadata_target_path: "{{ ztp_target_path }}"

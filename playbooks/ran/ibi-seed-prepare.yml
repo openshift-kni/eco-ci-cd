@@ -7,7 +7,8 @@
 # -----------------------------------------------------------------------------
 # Playbook Name: Prepare IBI seed
 # Description  : Prepares an installed IBI seed SNO before it is detached from
-#                ACM. Reuses ibu-prepare-spoke-sno.yml to retrieve the spoke
+#                ACM. Waits for the seed's performance configuration to finish
+#                rolling out. Reuses ibu-prepare-spoke-sno.yml to retrieve the spoke
 #                kubeconfig and fix the CoreOS extensions image in the
 #                disconnected registry, then validates and records the seed's
 #                completed OpenShift version on the Ansible controller.
@@ -23,6 +24,8 @@
 # Key Tasks:
 #   - Validate all required inputs and enforce a single seed bastion target
 #   - Create output directories and remove any stale result files on the controller
+#   - Wait for the master pool and node to apply the performance profile before
+#     the first ClusterVersion read (30-minute budget, 30 seconds between polls)
 #   - Import ibu-prepare-spoke-sno.yml to retrieve kubeconfig and fix CoreOS extensions image
 #   - Retry failed ClusterVersion reads, then validate the completed seed version
 #     (five retries, 60-second delay, 120-second action timeout including SSH overhead;
@@ -37,6 +40,8 @@
 #     --extra-vars "hub_cluster=kni-qe-127 spoke_cluster=ibi-seed \
 #       ibi_seed_version_file=/tmp/ibi-seed-result/ibi-seed-version \
 #       ibi_seed_diagnostics_dir=/tmp/ibi-seed-result"
+#   Use --tags ibi_seed_readiness with just hub_cluster and spoke_cluster
+#   to check readiness without preparing the seed or changing output files.
 #
 # Required variables:
 #   hub_cluster               # string: Hub cluster name passed to ibu-prepare-spoke-sno.yml (required)
@@ -49,9 +54,8 @@
 #   disconnected_registry_port  # string/int: Internal registry port (from bastion inventory)
 #   pull_secret_string          # string: Base64-encoded Docker config JSON (from inventory vault)
 #
-# Note: import_playbook cannot be placed inside a block/rescue. Any failure in
-#   ibu-prepare-spoke-sno.yml (missing hub kubeconfig, ACM secret not found, etc.)
-#   propagates as a plain Ansible error without writing a diagnostic artifact.
+# Note: Readiness and shared preparation failures stop at the failed task.
+#   Only the final seed metadata play writes a diagnostic artifact.
 #
 # Outputs:
 #   /tmp/<spoke_cluster>-kubeconfig     — kubeconfig left on the seed bastion by ibu-prepare-spoke-sno.yml
@@ -102,6 +106,87 @@
           loop:
             - "{{ ibi_seed_version_file }}"
             - "{{ ibi_seed_diagnostics_dir }}/ibi-seed-version-error.json"
+
+- name: Wait for the IBI seed to finish performance tuning
+  hosts: bastion
+  gather_facts: false
+  tags: [ibi_seed_readiness]
+  vars:
+    _ibi_seed_config: "{{ _ibi_seed_secret.resources[0].data.kubeconfig | b64decode | from_yaml }}"
+    _ibi_seed_expired: "{{ now().timestamp() >= _ibi_seed_deadline | int }}"
+  tasks:
+    - name: Read the seed admin kubeconfig from the hub for readiness checks
+      kubernetes.core.k8s_info:
+        kubeconfig: "/home/telcov10n/project/generated/{{ hub_cluster }}/auth/kubeconfig"
+        api_version: v1
+        kind: Secret
+        namespace: "{{ spoke_cluster }}"
+        name: "{{ spoke_cluster }}-admin-kubeconfig"
+      register: _ibi_seed_secret
+      no_log: true
+
+    - name: Require the managed seed admin kubeconfig
+      ansible.builtin.assert:
+        that:
+          - _ibi_seed_secret.resources | default([]) | length == 1
+          - _ibi_seed_secret.resources[0].data.kubeconfig | default('') | length > 0
+        fail_msg: The hub did not return the seed admin kubeconfig. Check the managed seed deployment.
+
+    - name: Set a shared deadline for seed readiness
+      ansible.builtin.set_fact:
+        _ibi_seed_deadline: "{{ now().timestamp() | int + 1800 }}"
+
+    - name: Wait for the IBI master pool to apply the performance profile
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ _ibi_seed_config }}"
+        api_version: machineconfiguration.openshift.io/v1
+        kind: MachineConfigPool
+        name: master
+      register: _ibi_seed_pool
+      vars:
+        _pool: "{{ _ibi_seed_pool.resources | default([]) | first | default({}) }}"
+        _conditions: "{{ _pool.status.conditions | default([]) | items2dict(key_name='type', value_name='status') }}"
+      failed_when: >-
+        _ibi_seed_expired or _ibi_seed_pool is failed or
+        '50-performance-openshift-node-performance-profile' not in
+          (_pool.status.configuration.source | default([]) | map(attribute='name') | list) or
+        _pool.spec.configuration.name | default('') | length == 0 or
+        _pool.status.configuration.name | default('') != _pool.spec.configuration.name or
+        _pool.status.machineCount | default(0) != 1 or
+        _pool.status.readyMachineCount | default(0) != 1 or
+        _pool.status.updatedMachineCount | default(0) != 1 or
+        _conditions.Updated | default('') != 'True' or
+        _conditions.Updating | default('') != 'False' or
+        _conditions.Degraded | default('') != 'False'
+      until: _ibi_seed_pool is succeeded or _ibi_seed_expired
+      retries: 60
+      delay: 30
+      timeout: 300
+      no_log: true
+
+    - name: Wait for the IBI master node to be Ready on the updated configuration
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ _ibi_seed_config }}"
+        api_version: v1
+        kind: Node
+        label_selectors:
+          - node-role.kubernetes.io/master
+      register: _ibi_seed_nodes
+      vars:
+        _node: "{{ _ibi_seed_nodes.resources | default([]) | first | default({}) }}"
+        _config: "{{ _ibi_seed_pool.resources[0].status.configuration.name }}"
+      failed_when: >-
+        _ibi_seed_expired or _ibi_seed_nodes is failed or
+        _ibi_seed_nodes.resources | default([]) | length != 1 or
+        _node.metadata.annotations['machineconfiguration.openshift.io/currentConfig'] | default('') != _config or
+        _node.metadata.annotations['machineconfiguration.openshift.io/desiredConfig'] | default('') != _config or
+        (_node.status.conditions | default([]) | selectattr('type', 'equalto', 'Ready') |
+         selectattr('status', 'equalto', 'True') | list | length) != 1
+      until: _ibi_seed_nodes is succeeded or _ibi_seed_expired
+      retries: 60
+      delay: 30
+      timeout: 300
+      no_log: true
 
 - name: Prepare the seed kubeconfig and CoreOS extensions image
   ansible.builtin.import_playbook: ibu-prepare-spoke-sno.yml

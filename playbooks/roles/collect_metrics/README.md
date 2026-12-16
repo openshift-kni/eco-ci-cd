@@ -41,6 +41,7 @@ Container image digests are collected separately via `collect_containers_list` a
 | Variable | Default | Description |
 |---|---|---|
 | `collect_containers_list` | `[]` | List of container image references (e.g. `registry.example.com/org/image:tag`). Each image yields a metric keyed by the image name with `:` replaced by `_` |
+| `collect_metrics_acm_namespace` | `open-cluster-management` | Namespace the ACM operator is subscribed in, used by the `acm` category to read `acm-operator-subscription` |
 
 ### Output
 

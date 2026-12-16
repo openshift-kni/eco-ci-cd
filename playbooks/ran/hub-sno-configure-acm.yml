@@ -45,7 +45,12 @@
 #   13. Waits for siteconfig-controller-manager deployment to be available
 #
 # Important Notes:
-#   - MultiClusterHub will be created if it doesn't exist (in multicluster-engine namespace)
+#   - MultiClusterHub will be created if it doesn't exist, in mch_namespace
+#     (default: multicluster-engine). ACM hub components (console, grc, search,
+#     siteconfig-controller-manager, ...) are deployed into that namespace.
+#     To keep ACM hub components in a dedicated namespace, subscribe the ACM
+#     operator there and pass the same namespace here, e.g.:
+#       --extra-vars "mch_namespace=rhacm"
 #   - RHCOS ISO must be pre-downloaded to the cache directory before running this playbook
 #   - HTTP store must be configured and running on the bastion host
 
@@ -74,7 +79,14 @@
   environment:
     K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
   vars:
-    mch_namespace: open-cluster-management
+    # Namespace holding the MultiClusterHub CR and the ACM hub components it
+    # deploys (console, grc, search, siteconfig-controller-manager, ...).
+    # Defaults to the MCE namespace to keep the historical layout; set it to a
+    # dedicated namespace (e.g. rhacm) to separate ACM hub components from MCE.
+    # It must match the namespace the ACM operator is subscribed in.
+    mch_namespace: multicluster-engine
+    # Namespace of the Multicluster Engine operator and its components
+    # (assisted-service, AgentServiceConfig, infrastructure-operator, ...).
     mce_namespace: multicluster-engine
     mch_cr_name: multiclusterhub
     timeout_mch: 600
@@ -227,7 +239,7 @@
         api_version: operator.open-cluster-management.io/v1
         kind: MultiClusterHub
         name: "{{ mch_cr_name }}"
-        namespace: "{{ mce_namespace }}"
+        namespace: "{{ mch_namespace }}"
       register: mch_info
 
     - name: Create MultiClusterHub Resource
@@ -241,7 +253,7 @@
         api_version: operator.open-cluster-management.io/v1
         kind: MultiClusterHub
         name: "{{ mch_cr_name }}"
-        namespace: "{{ mce_namespace }}"
+        namespace: "{{ mch_namespace }}"
       register: mch_info
       until:
         - mch_info.resources | length > 0
@@ -252,7 +264,7 @@
 
     - name: Report MultiClusterHub status
       ansible.builtin.debug:
-        msg: "MultiClusterHub in namespace '{{ mce_namespace }}' is Running."
+        msg: "MultiClusterHub in namespace '{{ mch_namespace }}' is Running."
       when: mch_info is succeeded
 
     - name: Create ConfigMap for mirror registry
@@ -354,7 +366,7 @@
         api_version: operator.open-cluster-management.io/v1
         kind: MultiClusterHub
         name: "{{ mch_cr_name }}"
-        namespace: "{{ mce_namespace }}"
+        namespace: "{{ mch_namespace }}"
         patch:
           - op: add
             path: /spec/overrides/components/-
@@ -374,7 +386,7 @@
             api_version: operator.open-cluster-management.io/v1
             kind: MultiClusterHub
             name: "{{ mch_cr_name }}"
-            namespace: "{{ mce_namespace }}"
+            namespace: "{{ mch_namespace }}"
           register: mch_info
           retries: 3
           delay: 20
@@ -393,7 +405,7 @@
             api_version: operator.open-cluster-management.io/v1
             kind: MultiClusterHub
             name: "{{ mch_cr_name }}"
-            namespace: "{{ mce_namespace }}"
+            namespace: "{{ mch_namespace }}"
             patch:
               - op: replace
                 path: /spec/overrides/components/{{ siteconfig_component_index }}/enabled
@@ -415,7 +427,7 @@
         api_version: apps/v1
         kind: Deployment
         name: siteconfig-controller-manager
-        namespace: "{{ mce_namespace }}"
+        namespace: "{{ mch_namespace }}"
       register: siteconfig_deployment_exists
       until: siteconfig_deployment_exists.resources | length > 0
       retries: 30
@@ -427,7 +439,7 @@
         api_version: apps/v1
         kind: Deployment
         name: siteconfig-controller-manager
-        namespace: "{{ mce_namespace }}"
+        namespace: "{{ mch_namespace }}"
       register: siteconfig_deployment_status
       until:
         - siteconfig_deployment_status.resources | length > 0
@@ -439,7 +451,7 @@
 
     - name: Report siteconfig-controller-manager status
       ansible.builtin.debug:
-        msg: "siteconfig-controller-manager deployment in namespace '{{ mce_namespace }}' is Available."
+        msg: "siteconfig-controller-manager deployment in namespace '{{ mch_namespace }}' is Available."
       when:
         - siteconfig_deployment_status is not skipped
         - siteconfig_deployment_status is succeeded

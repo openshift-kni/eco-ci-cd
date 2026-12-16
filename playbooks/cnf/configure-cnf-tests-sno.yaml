@@ -9,15 +9,19 @@
 # certain CNF tests, as required by the CNF Networking SNO lane.
 #
 # - Validate that the cluster is the expected unconfigured single-node SNO.
+# - Enable only the reference MultiNetworkPolicy Network setting.
 # - Label master0 with the CNF worker role used by the reference SNO profile.
 # - Keep master0 in the built-in master MachineConfigPool; use the
 #   workercnf label only for CNF test scheduling.
 # - Apply the existing SCTP MachineConfig template to the master pool.
-# - Wait for the MachineConfig rollout and master0 to return Ready.
+# - Wait for the network operator/MultiNetworkPolicy resources and the
+#   MachineConfig rollout to become healthy.
 #
 # This is the configuration half of the configure-then-test Jenkins flow. It
-# does not run tests and does not configure the Network CR, PTP, FEC, xt-u32,
-# SR-IOV policies, or switches. The reference CNF test child uses
+# does not run tests. It enables only Network.spec.useMultiNetworkPolicy,
+# applies the SCTP MachineConfig and adds the workercnf scheduling label. It
+# does not configure PTP, FEC, xt-u32, SR-IOV policies, or switches. The
+# reference CNF test child uses
 # CNF_TEST_ROLE=workercnf and CNF_NODES_NUMBER=1.
 #
 ## Prerequisites:
@@ -26,9 +30,9 @@
 # - An inventory with a host named bastion and API connectivity to the SNO.
 # - A readable kubeconfig for kni-qe-136 on the Ansible target host.
 # - One Ready node named master0 with master and worker node-role labels.
-# - A healthy one-node master MachineConfigPool and no pre-existing workercnf
-#   node label, custom workercnf MachineConfigPool, or load-sctp-module
-#   MachineConfig.
+# - A healthy one-node master MachineConfigPool and no custom workercnf MCP.
+#   An existing workercnf label or load-sctp-module MachineConfig is accepted
+#   only when it exactly matches the SNO configuration this playbook manages.
 # - An approved maintenance window and recovery plan. MCP/MachineConfig changes
 #   may reboot the only cluster node and interrupt API availability.
 #
@@ -69,16 +73,16 @@
 #   is enabled. Run CNF tests in a later, separate parent build.
 #
 ## Notes and recovery:
-# - The playbook deliberately fails if the CNF label, a custom workercnf pool,
-#   or the SCTP MachineConfig exists before starting, avoiding partial or
-#   unrelated configuration.
-# - If interrupted after it begins changing the SNO, inspect node labels, all
-#   MCPs, and MachineConfigs before retrying. There is no automatic rollback.
+# - The playbook rejects conflicting CNF labels, a custom workercnf pool, or an
+#   SCTP MachineConfig that does not match the master-pool template. Correct
+#   prior label/SCTP state is idempotent, so the MNP setup can be resumed.
+# - If interrupted after it begins changing the SNO, inspect the Network CR,
+#   MultiNetworkPolicy CRD/daemonset, node labels, all MCPs, and MachineConfigs
+#   before retrying. There is no automatic rollback.
 # Assisted-by: GPT-6 Luna OpenAI
-# Prepare the one-node CNF/SCTP scheduling label and master-pool configuration
-# used by the existing SNO CNF test profile.
-# This intentionally does not apply the broader MNO Network, PTP, FEC, or
-# xt-u32 configuration from deploy-cnf-config.yaml.
+# Prepare the one-node CNF/MultiNetworkPolicy/SCTP settings required by the
+# existing SNO CNF test profile. Only the MNP Network setting is applied; this
+# intentionally omits the unrelated MNO PTP, FEC, xt-u32, and SR-IOV changes.
 - name: Configure one SNO node for CNF SCTP tests
   hosts: bastion
   gather_facts: false
@@ -141,20 +145,98 @@
         name: master
       register: master_pool
 
-    - name: Require a healthy baseline and no partial prior CNF setup
+    - name: Read the cluster Network configuration
+      kubernetes.core.k8s_info:
+        api_version: operator.openshift.io/v1
+        kind: Network
+        name: cluster
+      register: cluster_network
+
+    - name: Render the expected master-pool SCTP MachineConfig
+      ansible.builtin.set_fact:
+        expected_sctp_machine_config: "{{ lookup('template', 'templates/sctp_load_mc.j2') | from_yaml }}"
+
+    - name: Require a healthy SNO and no conflicting prior CNF setup
       ansible.builtin.assert:
         that:
           - master_pool.resources | length == 1
+          - cluster_network.resources | length == 1
+          - cluster_network.resources[0].spec.defaultNetwork.type == 'OVNKubernetes'
           - master_pool.resources[0].status.machineCount | int == 1
           - master_pool.resources[0].status.readyMachineCount | int == 1
           - master_pool.resources[0].status.updatedMachineCount | int == 1
           - master_pool.resources[0].status.degradedMachineCount | int == 0
           - existing_workercnf_pool.resources | length == 0
-          - existing_sctp_machine_config.resources | length == 0
-          - "'node-role.kubernetes.io/workercnf' not in sno_nodes.resources[0].metadata.labels"
+          - >-
+            'node-role.kubernetes.io/workercnf' not in sno_nodes.resources[0].metadata.labels or
+            sno_nodes.resources[0].metadata.labels.get('node-role.kubernetes.io/workercnf') == ''
+          - >-
+            existing_sctp_machine_config.resources | length == 0 or
+            existing_sctp_machine_config.resources[0].metadata.labels.get('machineconfiguration.openshift.io/role') == 'master'
+          - >-
+            existing_sctp_machine_config.resources | length == 0 or
+            existing_sctp_machine_config.resources[0].spec.config == expected_sctp_machine_config.spec.config
         fail_msg: >-
-          The SNO is not at the expected unconfigured CNF baseline, or a partial
-          workercnf/SCTP setup already exists. Inspect the cluster before retrying.
+          The SNO is not healthy or its existing workercnf/SCTP configuration
+          conflicts with this reference setup. Inspect the Network CR, node label,
+          MachineConfig, and MCPs before retrying.
+
+    - name: Enable only the reference MultiNetworkPolicy Network setting
+      kubernetes.core.k8s_json_patch:
+        api: operator.openshift.io/v1
+        kind: Network
+        name: cluster
+        patch:
+          - op: add
+            path: /spec/useMultiNetworkPolicy
+            value: true
+
+    - name: Wait for the network ClusterOperator to become healthy
+      kubernetes.core.k8s_info:
+        api_version: config.openshift.io/v1
+        kind: ClusterOperator
+        name: network
+      register: network_operator
+      until: >-
+        network_operator.resources | length == 1 and
+        network_operator.resources[0].status.conditions | default([]) |
+          selectattr('type', 'equalto', 'Available') |
+          selectattr('status', 'equalto', 'True') | list | length == 1 and
+        network_operator.resources[0].status.conditions | default([]) |
+          selectattr('type', 'equalto', 'Progressing') |
+          selectattr('status', 'equalto', 'False') | list | length == 1 and
+        network_operator.resources[0].status.conditions | default([]) |
+          selectattr('type', 'equalto', 'Degraded') |
+          selectattr('status', 'equalto', 'False') | list | length == 1
+      retries: 60
+      delay: 10
+
+    - name: Wait for the MultiNetworkPolicy CRD
+      kubernetes.core.k8s_info:
+        api_version: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        name: multi-networkpolicies.k8s.cni.cncf.io
+      register: multinetworkpolicy_crd
+      until: multinetworkpolicy_crd.resources | length == 1
+      retries: 60
+      delay: 10
+
+    - name: Wait for the Multus MultiNetworkPolicy daemonset
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: DaemonSet
+        namespace: openshift-multus
+        name: multus-networkpolicy
+      register: multinetworkpolicy_daemonset
+      until: >-
+        multinetworkpolicy_daemonset.resources | length == 1 and
+        multinetworkpolicy_daemonset.resources[0].status.desiredNumberScheduled | default(0) | int > 0 and
+        multinetworkpolicy_daemonset.resources[0].status.numberReady | default(0) | int ==
+          multinetworkpolicy_daemonset.resources[0].status.desiredNumberScheduled | int and
+        multinetworkpolicy_daemonset.resources[0].status.updatedNumberScheduled | default(0) | int ==
+          multinetworkpolicy_daemonset.resources[0].status.desiredNumberScheduled | int
+      retries: 60
+      delay: 10
 
     - name: Add the reference SNO CNF role to the single worker-capable node
       kubernetes.core.k8s:
@@ -216,5 +298,6 @@
       ansible.builtin.debug:
         msg: >-
           master0 is Ready in the built-in master pool, has the workercnf
-          scheduling label, and has the SCTP MachineConfig applied to the
-          master role. This configuration may reboot the SNO node.
+          scheduling label, MultiNetworkPolicy is enabled and ready, and the
+          SCTP MachineConfig is applied to the master role. The MachineConfig
+          rollout may reboot the SNO node.

@@ -1,0 +1,4 @@
+---
+# Namespace the ACM operator is subscribed in. Override when the ACM operator
+# is installed into a dedicated namespace (e.g. rhacm).
+collect_metrics_acm_namespace: open-cluster-management

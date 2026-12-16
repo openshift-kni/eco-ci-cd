@@ -2,5 +2,5 @@ apiVersion: operator.open-cluster-management.io/v1
 kind: MultiClusterHub
 metadata:
   name: multiclusterhub
-  namespace: "{{ operator_item.nsname }}"
+  namespace: "{{ operator_item.mch_namespace | default(operator_item.nsname) }}"
 spec: {}

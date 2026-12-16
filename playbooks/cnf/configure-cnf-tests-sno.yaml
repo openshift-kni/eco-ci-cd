@@ -37,9 +37,8 @@
 ## Optional extra variables (defaults shown):
 # - cnf_node_name: node to configure; default master0. This playbook asserts
 #   that the cluster has exactly this one node.
-# - cnf_nodes_role: CNF MachineConfigPool/node label; default workercnf to match
-#   the reference SNO profile. Do not override for kni-qe-136 without reviewing
-#   the test runner's ROLE_WORKER_CNF selector and SCTP MachineConfig role.
+# - cnf_nodes_role: must remain workercnf to match the reference SNO profile,
+#   node selector, test runner's ROLE_WORKER_CNF selector, and SCTP role.
 #
 # No other extra variables are consumed. The inventory supplies bastion
 # connection details; the MachineConfig is rendered from the existing
@@ -80,6 +79,14 @@
   environment:
     K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
   tasks:
+    - name: Require the reference SNO CNF role
+      ansible.builtin.assert:
+        that:
+          - cnf_nodes_role == 'workercnf'
+        fail_msg: >-
+          This SNO playbook only supports the reference workercnf role; no
+          cluster resources were changed.
+
     - name: Read SNO nodes
       kubernetes.core.k8s_info:
         api_version: v1
@@ -170,7 +177,7 @@
             paused: false
             nodeSelector:
               matchLabels:
-                "node-role.kubernetes.io/{{ cnf_nodes_role }}": ""
+                node-role.kubernetes.io/workercnf: ""
 
     - name: Wait for the one-node CNF pool to settle
       kubernetes.core.k8s_info:

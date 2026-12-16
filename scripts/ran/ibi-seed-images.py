@@ -27,6 +27,10 @@ class MirrorError(Exception):
     """An intentionally sanitized operation or validation failure."""
 
 
+class ManifestNotFound(MirrorError):
+    """The registry explicitly reported a missing manifest."""
+
+
 class SeedImages:
     """One invocation with an isolated working directory and execution budget."""
 
@@ -51,7 +55,11 @@ class SeedImages:
             raise MirrorError(operation + " timed out") from None
         if result.returncode:
             # Registry/oc stderr can include credentials or cluster URLs.
-            raise MirrorError(operation + " failed (exit " + str(result.returncode) + ")")
+            message = operation + " failed (exit " + str(result.returncode) + ")"
+            if (args[:3] == ["skopeo", "inspect", "--raw"] and result.returncode == 2
+                    and b"manifest unknown" in result.stderr.lower()):
+                raise ManifestNotFound(message)
+            raise MirrorError(message)
         return result.stdout
 
     def write(self, name, value):
@@ -194,25 +202,49 @@ class SeedImages:
         if not refs:
             raise MirrorError("Seed inventory is empty")
         (self.work / "report" / "containers.list").write_text("\n".join(refs) + "\n")
+        images = self.plan_dependencies(refs, source_routes, target_routes, lock["catalogs"])
+        self.write("plan.json", {"seed_digest": seed_digest, "version": self.config["version"],
+                           "git_revision": self.config["git_revision"], "mappings": target_routes,
+                           "images": images})
+        print("Locked seed inventory: " + str(len(images)) + " images", flush=True)
+
+    def plan_dependencies(self, refs, source_routes, target_routes, catalogs):
+        """Keep each inventory destination, even when two references share a digest."""
         images = []
+        verified_sources = {}
+        missing = []
         for ref in refs:
             repo, value, immutable = self.split(ref)
             source_repo, target_repo = self.mapped(repo, source_routes), self.mapped(repo, target_routes)
             tag = None
             if not immutable:
                 tag = value
-                snapshot = lock["catalogs"].get(source_repo + ":" + tag)
+                snapshot = catalogs.get(source_repo + ":" + tag)
                 if not snapshot:
                     raise MirrorError("Inventory tag has no pre-generation catalog snapshot: " + ref)
                 value = snapshot
                 self.check(source_repo + ":" + tag, value)
-            self.check(source_repo + "@" + value, value)
-            images.append({"reference": ref, "source": source_repo + "@" + value,
-                           "target": target_repo + "@" + value, "digest": value, "catalog_tag": tag})
-        self.write("plan.json", {"seed_digest": seed_digest, "version": self.config["version"],
-                           "git_revision": self.config["git_revision"], "mappings": target_routes,
-                           "images": images})
-        print("Locked seed inventory: " + str(len(images)) + " images", flush=True)
+            image = {"reference": ref, "source": source_repo + "@" + value,
+                     "target": target_repo + "@" + value, "digest": value, "catalog_tag": tag}
+            try:
+                self.check(image["source"], value)
+            except ManifestNotFound:
+                if not immutable:
+                    raise
+                missing.append(image)
+            else:
+                if immutable:
+                    verified_sources.setdefault(value, image["source"])
+            images.append(image)
+
+        # An operator and the release can reference the same content. The
+        # verified copy may appear later in containers.list. Never reroute tags.
+        for image in missing:
+            alternate = verified_sources.get(image["digest"])
+            if not alternate:
+                raise ManifestNotFound("No verified inventory source for " + image["source"])
+            image["source"] = alternate
+        return images
 
     def transfer(self):
         plan = json.loads((self.work / "plan.json").read_text())

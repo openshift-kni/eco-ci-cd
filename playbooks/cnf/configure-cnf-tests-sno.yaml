@@ -10,8 +10,9 @@
 #
 # - Validate that the cluster is the expected unconfigured single-node SNO.
 # - Label master0 with the CNF worker role used by the reference SNO profile.
-# - Create a one-node workercnf MachineConfigPool.
-# - Apply the existing SCTP MachineConfig template to that pool.
+# - Keep master0 in the built-in master MachineConfigPool; use the
+#   workercnf label only for CNF test scheduling.
+# - Apply the existing SCTP MachineConfig template to the master pool.
 # - Wait for the MachineConfig rollout and master0 to return Ready.
 #
 # This is the configuration half of the configure-then-test Jenkins flow. It
@@ -26,7 +27,8 @@
 # - A readable kubeconfig for kni-qe-136 on the Ansible target host.
 # - One Ready node named master0 with master and worker node-role labels.
 # - A healthy one-node master MachineConfigPool and no pre-existing workercnf
-#   node label, MachineConfigPool, or load-sctp-module MachineConfig.
+#   node label, custom workercnf MachineConfigPool, or load-sctp-module
+#   MachineConfig.
 # - An approved maintenance window and recovery plan. MCP/MachineConfig changes
 #   may reboot the only cluster node and interrupt API availability.
 #
@@ -37,8 +39,10 @@
 ## Optional extra variables (defaults shown):
 # - cnf_node_name: node to configure; default master0. This playbook asserts
 #   that the cluster has exactly this one node.
-# - cnf_nodes_role: must remain workercnf to match the reference SNO profile,
-#   node selector, test runner's ROLE_WORKER_CNF selector, and SCTP role.
+# - cnf_nodes_role: must remain workercnf for the reference SNO test-scheduling
+#   label and the test runner's ROLE_WORKER_CNF selector.
+# - sctp_machine_config_role: must remain master because MCO keeps SNO control-
+#   plane nodes in the built-in master pool and rejects custom worker pools.
 #
 # No other extra variables are consumed. The inventory supplies bastion
 # connection details; the MachineConfig is rendered from the existing
@@ -54,7 +58,10 @@
 # - Apply after explicit approval (may reboot master0):
 #   ansible-playbook \
 #     -i ./inventories/cnf/run-tests.yaml \
-#     -e "kubeconfig=/home/telcov10n/project/generated/kni-qe-136/auth/kubeconfig cnf_node_name=master0 cnf_nodes_role=workercnf" \
+#     -e "kubeconfig=/home/telcov10n/project/generated/kni-qe-136/auth/kubeconfig" \
+#     -e "cnf_node_name=master0" \
+#     -e "cnf_nodes_role=workercnf" \
+#     -e "sctp_machine_config_role=master" \
 #     ./playbooks/cnf/configure-cnf-tests-sno.yaml
 #
 # - Preferred Jenkins entry point: e2e-network-sno with only
@@ -62,12 +69,14 @@
 #   is enabled. Run CNF tests in a later, separate parent build.
 #
 ## Notes and recovery:
-# - The playbook deliberately fails if any CNF label/pool/SCTP MachineConfig
-#   exists before starting, to avoid overwriting a partial or unrelated setup.
+# - The playbook deliberately fails if the CNF label, a custom workercnf pool,
+#   or the SCTP MachineConfig exists before starting, avoiding partial or
+#   unrelated configuration.
 # - If interrupted after it begins changing the SNO, inspect node labels, all
 #   MCPs, and MachineConfigs before retrying. There is no automatic rollback.
 # Assisted-by: GPT-6 Luna OpenAI
-# Prepare the one-node CNF/SCTP role used by the existing SNO CNF test profile.
+# Prepare the one-node CNF/SCTP scheduling label and master-pool configuration
+# used by the existing SNO CNF test profile.
 # This intentionally does not apply the broader MNO Network, PTP, FEC, or
 # xt-u32 configuration from deploy-cnf-config.yaml.
 - name: Configure one SNO node for CNF SCTP tests
@@ -75,6 +84,7 @@
   gather_facts: false
   vars:
     cnf_nodes_role: workercnf
+    sctp_machine_config_role: master
     cnf_node_name: master0
   environment:
     K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
@@ -83,9 +93,10 @@
       ansible.builtin.assert:
         that:
           - cnf_nodes_role == 'workercnf'
+          - sctp_machine_config_role == 'master'
         fail_msg: >-
-          This SNO playbook only supports the reference workercnf role; no
-          cluster resources were changed.
+          This SNO playbook requires the workercnf scheduling label and master
+          MachineConfig role; no cluster resources were changed.
 
     - name: Read SNO nodes
       kubernetes.core.k8s_info:
@@ -114,7 +125,7 @@
         api_version: machineconfiguration.openshift.io/v1
         kind: MachineConfigPool
         name: "{{ cnf_nodes_role }}"
-      register: existing_cnf_pool
+      register: existing_workercnf_pool
 
     - name: Read existing SCTP MachineConfig
       kubernetes.core.k8s_info:
@@ -138,7 +149,7 @@
           - master_pool.resources[0].status.readyMachineCount | int == 1
           - master_pool.resources[0].status.updatedMachineCount | int == 1
           - master_pool.resources[0].status.degradedMachineCount | int == 0
-          - existing_cnf_pool.resources | length == 0
+          - existing_workercnf_pool.resources | length == 0
           - existing_sctp_machine_config.resources | length == 0
           - "'node-role.kubernetes.io/workercnf' not in sno_nodes.resources[0].metadata.labels"
         fail_msg: >-
@@ -156,78 +167,30 @@
             labels:
               node-role.kubernetes.io/workercnf: ""
 
-    - name: Create the one-node workercnf MachineConfigPool
-      kubernetes.core.k8s:
-        state: present
-        definition:
-          apiVersion: machineconfiguration.openshift.io/v1
-          kind: MachineConfigPool
-          metadata:
-            name: "{{ cnf_nodes_role }}"
-            labels:
-              machineconfiguration.openshift.io/role: "{{ cnf_nodes_role }}"
-          spec:
-            machineConfigSelector:
-              matchExpressions:
-                - key: machineconfiguration.openshift.io/role
-                  operator: In
-                  values:
-                    - "{{ cnf_nodes_role }}"
-                    - worker
-            paused: false
-            nodeSelector:
-              matchLabels:
-                node-role.kubernetes.io/workercnf: ""
-
-    - name: Wait for the one-node CNF pool to settle
-      kubernetes.core.k8s_info:
-        api_version: machineconfiguration.openshift.io/v1
-        kind: MachineConfigPool
-        name: "{{ cnf_nodes_role }}"
-      register: cnf_pool
-      until:
-        - cnf_pool.resources | length == 1
-        - cnf_pool.resources[0].status.machineCount | default(0) | int == 1
-        - cnf_pool.resources[0].status.readyMachineCount | default(0) | int == 1
-        - cnf_pool.resources[0].status.updatedMachineCount | default(0) | int == 1
-        - cnf_pool.resources[0].status.degradedMachineCount | default(0) | int == 0
-        - >-
-          cnf_pool.resources[0].status.conditions |
-          selectattr('type', 'equalto', 'Updated') |
-          selectattr('status', 'equalto', 'True') |
-          list | length == 1
-        - >-
-          cnf_pool.resources[0].status.conditions |
-          selectattr('type', 'equalto', 'Degraded') |
-          selectattr('status', 'equalto', 'False') |
-          list | length == 1
-      retries: 90
-      delay: 20
-
-    - name: Enable SCTP using the existing MNO MachineConfig template on the SNO role
+    - name: Enable SCTP on the SNO master pool
       kubernetes.core.k8s:
         state: present
         definition: "{{ lookup('template', 'templates/sctp_load_mc.j2') }}"
 
-    - name: Wait for the SCTP MachineConfig rollout to finish
+    - name: Wait for the master MCP SCTP rollout to finish
       kubernetes.core.k8s_info:
         api_version: machineconfiguration.openshift.io/v1
         kind: MachineConfigPool
-        name: "{{ cnf_nodes_role }}"
-      register: cnf_pool_after_sctp
+        name: master
+      register: master_pool_after_sctp
       until:
-        - cnf_pool_after_sctp.resources | length == 1
-        - cnf_pool_after_sctp.resources[0].status.machineCount | default(0) | int == 1
-        - cnf_pool_after_sctp.resources[0].status.readyMachineCount | default(0) | int == 1
-        - cnf_pool_after_sctp.resources[0].status.updatedMachineCount | default(0) | int == 1
-        - cnf_pool_after_sctp.resources[0].status.degradedMachineCount | default(0) | int == 0
+        - master_pool_after_sctp.resources | length == 1
+        - master_pool_after_sctp.resources[0].status.machineCount | default(0) | int == 1
+        - master_pool_after_sctp.resources[0].status.readyMachineCount | default(0) | int == 1
+        - master_pool_after_sctp.resources[0].status.updatedMachineCount | default(0) | int == 1
+        - master_pool_after_sctp.resources[0].status.degradedMachineCount | default(0) | int == 0
         - >-
-          cnf_pool_after_sctp.resources[0].status.conditions |
+          master_pool_after_sctp.resources[0].status.conditions |
           selectattr('type', 'equalto', 'Updated') |
           selectattr('status', 'equalto', 'True') |
           list | length == 1
         - >-
-          cnf_pool_after_sctp.resources[0].status.conditions |
+          master_pool_after_sctp.resources[0].status.conditions |
           selectattr('type', 'equalto', 'Degraded') |
           selectattr('status', 'equalto', 'False') |
           list | length == 1
@@ -252,5 +215,6 @@
     - name: Confirm SNO CNF/SCTP preparation
       ansible.builtin.debug:
         msg: >-
-          master0 is Ready in the one-node workercnf pool with the SCTP
-          MachineConfig applied. This configuration may reboot the SNO node.
+          master0 is Ready in the built-in master pool, has the workercnf
+          scheduling label, and has the SCTP MachineConfig applied to the
+          master role. This configuration may reboot the SNO node.

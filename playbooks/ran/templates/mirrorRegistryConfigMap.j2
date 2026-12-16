@@ -65,6 +65,22 @@ data:
 
     [[registry]]
       prefix = ""
+      location = "registry.redhat.io/odf4"
+
+      [[registry.mirror]]
+        location = "{{ disconnected_registry_url }}:{{ disconnected_registry_port }}/operators/odf4"
+        pull-from-mirror = "digest-only"
+
+    [[registry]]
+      prefix = ""
+      location = "registry.redhat.io/cert-manager"
+
+      [[registry.mirror]]
+        location = "{{ disconnected_registry_url }}:{{ disconnected_registry_port }}/operators/cert-manager"
+        pull-from-mirror = "digest-only"
+
+    [[registry]]
+      prefix = ""
       location = "quay.io/openshift-release-dev/ocp-v4.0-art-dev"
       mirror-by-digest-only = true
 

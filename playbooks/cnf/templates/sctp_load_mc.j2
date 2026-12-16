@@ -1,8 +1,10 @@
+# Assisted-by: GPT-6 Luna OpenAI
 apiVersion: machineconfiguration.openshift.io/v1
 kind: MachineConfig
 metadata:
   labels:
-    machineconfiguration.openshift.io/role: "{{ cnf_nodes_role }}"
+    machineconfiguration.openshift.io/role: >-
+      {{ sctp_machine_config_role | default(cnf_nodes_role) }}
   name: load-sctp-module
 spec:
   config:

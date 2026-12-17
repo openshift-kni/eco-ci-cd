@@ -309,11 +309,9 @@
               when: item[0].key in ibi_ibbf_compare_data.expected_templates and ibi_ibbf_leaf_key in ibi_ibbf_leaf_snapshot
               no_log: true
 
-            # Normalize only the typed object-template envelope. Explicit recreateOption values
-            # and every field inside objectDefinition remain significant; only top-level TALM
-            # remediationAction differences are ignored. Other unexpected actual keys retain
-            # the previous behavior of comparing the fields specified by the expected policy.
-            - name: Compare specifications with the typed recreation default
+            # Account for API defaults on object templates and namespace selectors.
+            # Keep explicit values and nested object definitions intact. TALM controls remediationAction.
+            - name: Compare policy specifications with API defaults
               ansible.builtin.set_fact:
                 ibi_ibbf_snapshot_spec_matches: >-
                   {%- macro normalize(spec) -%}
@@ -327,6 +325,10 @@
                   {%- set expected = normalize(item.expected) | from_json -%}
                   {%- set result = namespace(matches=true) -%}
                   {%- for key, value in expected.items() if key != 'remediationAction' -%}
+                  {%- if key == 'namespaceSelector' and value is mapping and actual.get(key) is mapping
+                         and actual[key].get('terminatingInclusion') == 'Default' -%}
+                  {%- set value = {'terminatingInclusion': 'Default'} | combine(value) -%}
+                  {%- endif -%}
                   {%- set result.matches = result.matches and actual.get(key) == value -%}
                   {%- endfor -%}
                   {{ ibi_ibbf_snapshot_spec_matches | combine({item.owner:

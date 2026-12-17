@@ -1,0 +1,132 @@
+---
+- name: Hypershift NTO gotests
+  hosts: bastion
+  gather_facts: false
+  environment:
+    K8S_AUTH_KUBECONFIG: "/home/telcov10n/project/generated/{{ cluster_name }}/auth/kubeconfig"
+  vars:
+    kubeconfig: "/home/telcov10n/project/generated/{{ cluster_name }}/auth/kubeconfig"
+    hypershift_kubeconfig: "/home/telcov10n/project/generated/{{ hypershift_cluster_name }}/auth/kubeconfig"
+    nto_repo: https://github.com/openshift/cluster-node-tuning-operator
+    artifact_dir: /tmp/wip/artifacts
+    gotest_dir: /tmp/wip/gotest
+  tasks:
+    - name: Ensure required variables are defined
+      ansible.builtin.assert:
+        that:
+          - hypershift_cluster_name is defined
+
+    - name: Create temp must gather directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: build
+      register: must_gather_dir
+
+    - name: Ensure test directory does not exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      become: true
+      loop:
+        - "{{ gotest_dir }}"
+        - "{{ artifact_dir }}"
+
+    - name: Create new directory
+      ansible.builtin.file:
+        state: directory
+        path: "{{ artifact_dir }}"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0775'
+      become: true
+
+    - name: Collect Must Gather
+      ansible.builtin.shell: |
+        oc adm must-gather --kubeconfig={{ kubeconfig }} --dest-dir={{ must_gather_dir.path }}
+      register: must_gather
+      changed_when: must_gather.rc == 0
+
+    - name: Get Cluster version
+      kubernetes.core.k8s_info:
+        api_version: config.openshift.io/v1
+        kind: ClusterVersion
+        name: version
+      register: api_version
+
+    - name: Set ocp_version
+      ansible.builtin.set_fact:
+        ocp_version: "{{ api_version.resources[0].status.desired.version.split('.')[:2] | join('.') }}"
+
+    - name: Get tuned DaemonSet from hosted cluster
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: DaemonSet
+        name: tuned
+        namespace: openshift-cluster-node-tuning-operator
+      register: tuned_daemonset
+
+    - name: Set NTO image fact from tuned DaemonSet
+      ansible.builtin.set_fact:
+        nto_image: "{{ tuned_daemonset.resources[0].spec.template.spec.containers[0].image }}"
+
+    - name: Deploy Performance Profile
+      ansible.builtin.include_tasks:
+        tasks/hypershift_performance_profile.yml
+      vars:
+        pp_kubeconfig: "{{ hypershift_kubeconfig }}"
+        nodepool_namespace: "clusters"
+        performance_configmap_name: performance
+        performance_profile_name: performance
+
+    - name: Clone NTO repository
+      ansible.builtin.git:
+        repo: "{{ nto_repo }}"
+        dest: "{{ gotest_dir }}"
+        version: "release-{{ ocp_version }}"
+
+    - name: Create Go test script
+      ansible.builtin.copy:
+        dest: "{{ gotest_dir }}/run_gotests.sh"
+        mode: "0777"
+        content: |
+          #!/bin/bash
+          set -e
+          export PATH=/home/telcov10n/go/bin:/usr/local/go/bin:$PATH
+          export KUBECONFIG="{{ kubeconfig }}"
+          export PERF_TEST_PROFILE=performance
+          export IMAGE_REGISTRY="registry.stage.redhat.io/"
+          export CNF_TESTS_IMAGE=openshift5/cnf-tests-rhel9:v{{ ocp_version }}
+          export NTO_IMAGE="{{ nto_image }}"
+          export BUSY_CPUS_IMAGE=${CNF_TESTS_IMAGE}
+          export TEST_FOLDER_PATH='test/e2e/performanceprofile/functests'
+          export MUSTGATHER_DIR="{{ must_gather_dir.path }}"
+          export ROLE_WORKER_CNF=worker
+
+          export CLUSTER_NAME={{ cluster_name }}
+          export MANAGEMENT_CLUSTER_NAME={{ hypershift_cluster_name }}
+          export HYPERSHIFT_HOSTED_CLUSTER_KUBECONFIG="{{ kubeconfig }}"
+          export HYPERSHIFT_HOSTED_CONTROL_PLANE_NAMESPACE=clusters-{{ cluster_name }}
+          export CLUSTER_TYPE=hypershift
+          export HYPERSHIFT_MANAGEMENT_CLUSTER_KUBECONFIG="{{ hypershift_kubeconfig }}"
+          export KUBECONFIG=${HYPERSHIFT_HOSTED_CLUSTER_KUBECONFIG}
+          export HYPERSHIFT_MANAGEMENT_CLUSTER_NAMESPACE=${HYPERSHIFT_HOSTED_CONTROL_PLANE_NAMESPACE}
+
+
+          echo "Installing ginkgo and gomega..."
+          go install github.com/onsi/ginkgo/v2/ginkgo@latest
+
+          go mod vendor && go mod tidy
+          make vet
+
+          echo "Running gotests..."
+          ginkgo   -v -r  --keep-separate-reports --keep-going  --flake-attempts=2 --junit-report=_report.xml \
+            --label-filter="tier-0 && !openshift" \
+            --timeout=24h \
+            --output-dir={{ artifact_dir }} \
+            --require-suite ${TEST_FOLDER_PATH}/0_config \
+                            ${TEST_FOLDER_PATH}/1_performance \
+                            ${TEST_FOLDER_PATH}/2_performance_update \
+                            ${TEST_FOLDER_PATH}/3_performance_status \
+                            ${TEST_FOLDER_PATH}/6_mustgather_testing \
+                            ${TEST_FOLDER_PATH}/7_performance_kubelet_node \
+                            ${TEST_FOLDER_PATH}/8_performance_workloadhints

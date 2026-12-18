@@ -99,6 +99,78 @@
         state: directory
         recurse: true
 
+    - name: Provision must-gather-clean
+      # The report collector uses this binary to sanitize the affected must-gather
+      # TAR and omits that TAR when the binary is missing, so provisioning failure
+      # must never block the O-RAN tests or JUnit reporting.
+      # Download and extraction run on the controller: the bastion needs no GitHub egress.
+      vars:
+        must_gather_clean_arch_map:
+          x86_64: amd64
+          aarch64: arm64
+        must_gather_clean_checksums:
+          amd64: d9cbe97bd052c8775185055d75d45f1933d706af96dc0c54c4ce2b1db2167b43
+          arm64: 068c2f36c5fb0e4ce7a0c635f5bb1d9e81f7fd10fc629b12d2e5c6fb321ea002
+        must_gather_clean_archive: "must-gather-clean-linux-{{ must_gather_clean_arch }}.tar.gz"
+        must_gather_clean_release: "https://github.com/openshift/must-gather-clean/releases/download/v0.0.5"
+        must_gather_clean_tarball: "{{ must_gather_clean_scratch.path }}/{{ must_gather_clean_archive }}"
+      block:
+        - name: Detect bastion architecture
+          ansible.builtin.command: uname -m
+          changed_when: false
+          register: bastion_arch_result
+
+        - name: Select matching must-gather-clean release asset
+          ansible.builtin.set_fact:
+            must_gather_clean_arch: "{{ must_gather_clean_arch_map[bastion_arch_result.stdout | trim] }}"
+
+        - name: Create private scratch directory on controller
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: must-gather-clean.
+          become: false
+          delegate_to: localhost
+          register: must_gather_clean_scratch
+
+        - name: Download must-gather-clean release tarball on controller
+          ansible.builtin.get_url:
+            url: "{{ must_gather_clean_release }}/{{ must_gather_clean_archive }}"
+            dest: "{{ must_gather_clean_tarball }}"
+            checksum: "sha256:{{ must_gather_clean_checksums[must_gather_clean_arch] }}"
+            mode: "0600"
+          become: false
+          delegate_to: localhost
+
+        - name: Extract must-gather-clean binary on controller
+          ansible.builtin.unarchive:
+            src: "{{ must_gather_clean_tarball }}"
+            dest: "{{ must_gather_clean_scratch.path }}"
+            remote_src: true
+          become: false
+          delegate_to: localhost
+
+        - name: Install must-gather-clean binary into test directory
+          ansible.builtin.copy:
+            src: "{{ must_gather_clean_scratch.path }}/must-gather-clean"
+            dest: "{{ eco_gotest_dir }}/must-gather-clean"
+            mode: "0755"
+      rescue:
+        - name: Warn that must-gather-clean is unavailable
+          ansible.builtin.debug:
+            msg: >-
+              WARN: failed to provision must-gather-clean
+              ({{ ansible_failed_result.msg | default('unknown error') }}).
+              Tests and JUnit reporting continue; the collector omits the affected
+              must-gather TAR when the binary is missing.
+      always:
+        - name: Remove controller scratch directory
+          ansible.builtin.file:
+            path: "{{ must_gather_clean_scratch.path }}"
+            state: absent
+          when: must_gather_clean_scratch.path is defined
+          become: false
+          delegate_to: localhost
+
     - name: Gather cluster network information
       register: cluster_info
       environment:

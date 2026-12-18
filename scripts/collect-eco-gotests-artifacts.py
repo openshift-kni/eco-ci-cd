@@ -36,7 +36,7 @@ Usage:
         --k8s-reporter-dir /tmp/k8sreporter-5.0.1
 """
 
-from argparse import ArgumentParser
+from argparse import ArgumentParser, Namespace
 from contextlib import ExitStack
 from glob import glob
 from logging import INFO, basicConfig, error, exception, info, warning
@@ -49,6 +49,7 @@ from subprocess import DEVNULL, run
 from sys import exit, stdout
 from tarfile import open as tar_open
 from tempfile import TemporaryDirectory
+from typing import Optional
 from zipfile import ZIP_DEFLATED, ZipFile
 
 basicConfig(
@@ -86,7 +87,7 @@ config:
 """
 
 
-def write_xml_with_renamed_testsuites(src, dst, suite):
+def write_xml_with_renamed_testsuites(src: str, dst: str, suite: str) -> None:
     """Copy an XML file to dst, renaming testsuite attributes to the suite name."""
     with open(src, encoding="utf-8", newline="") as f:
         content = f.read()
@@ -96,7 +97,7 @@ def write_xml_with_renamed_testsuites(src, dst, suite):
     info("Copied %s → %s", src, dst)
 
 
-def _safe_member_name(name):
+def _safe_member_name(name: str) -> Optional[str]:
     """Normalize a tar member name for extraction, or None when unsafe.
 
     Member names are archive-controlled: absolute paths, parent
@@ -111,7 +112,7 @@ def _safe_member_name(name):
     return normalized
 
 
-def _safe_extract_tar(tar_path, dest_dir):
+def _safe_extract_tar(tar_path: str, dest_dir: str) -> int:
     """Extract regular files and directories from tar_path into dest_dir.
 
     Symlinks, hardlinks, special files and unsafe names are omitted:
@@ -149,7 +150,9 @@ def _safe_extract_tar(tar_path, dest_dir):
     return omitted
 
 
-def _run_must_gather_cleaner(cleaner_path, work_dir, extracted_dir):
+def _run_must_gather_cleaner(
+    cleaner_path: str, work_dir: str, extracted_dir: str
+) -> None:
     """Run the pinned must-gather-clean binary over the extracted tree.
 
     The confidential report.yaml the binary writes (it maps originals to
@@ -174,7 +177,7 @@ def _run_must_gather_cleaner(cleaner_path, work_dir, extracted_dir):
         raise RuntimeError("must-gather-clean produced no cleaned output")
 
 
-def _repack_tar(source_dir, tar_path):
+def _repack_tar(source_dir: str, tar_path: str) -> None:
     """Pack the cleaned tree back into a plain tar at tar_path."""
     with tar_open(tar_path, "w") as tf:
         for root, _, filenames in walk(source_dir):
@@ -183,7 +186,7 @@ def _repack_tar(source_dir, tar_path):
                 tf.add(file_path, arcname=relpath(file_path, source_dir))
 
 
-def _close_scratch(stack, suite):
+def _close_scratch(stack: ExitStack, suite: str) -> None:
     """Close the private scratch stack; cleanup failures stay contained.
 
     The cleaner may leave unreadable files behind. A cleanup failure is
@@ -202,7 +205,9 @@ def _close_scratch(stack, suite):
         )
 
 
-def add_sanitized_must_gather_tar(zf, tar_path, arcname, cleaner_path, suite):
+def add_sanitized_must_gather_tar(
+    zf: ZipFile, tar_path: str, arcname: str, cleaner_path: str, suite: str
+) -> bool:
     """Sanitize one must-gather tar and add the cleaned tar to zf.
 
     The tar is unpacked into a private temporary directory, cleaned by
@@ -257,7 +262,9 @@ def add_sanitized_must_gather_tar(zf, tar_path, arcname, cleaner_path, suite):
         _close_scratch(stack, suite)
 
 
-def create_k8sreporter_zip(suite, report_dir, k8s_reporter_dir):
+def create_k8sreporter_zip(
+    suite: str, report_dir: str, k8s_reporter_dir: str
+) -> None:
     """Zip all k8sreporter artifacts for a suite, excluding XML files.
 
     Every exact oran-must-gather.tar is sanitized with the pinned
@@ -303,7 +310,9 @@ def create_k8sreporter_zip(suite, report_dir, k8s_reporter_dir):
     info("Created %s (%d files)", zip_path, added)
 
 
-def prepare_report_files(suite, report_dir, report_out_dir):
+def prepare_report_files(
+    suite: str, report_dir: str, report_out_dir: str
+) -> None:
     """Publish the suite's Ginkgo JUnit report to the shared report directory.
 
     Only the raw Ginkgo JUnit report is written; the lossy Polarion
@@ -325,7 +334,13 @@ def prepare_report_files(suite, report_dir, report_out_dir):
         )
 
 
-def stage_suite_artifacts(suite, report_dir, junit_dir, k8s_reporter_dir, artifacts_dir):
+def stage_suite_artifacts(
+    suite: str,
+    report_dir: str,
+    junit_dir: str,
+    k8s_reporter_dir: str,
+    artifacts_dir: str,
+) -> None:
     """Stage junit_eco_gotests_<suite>/ for the caller to fetch via SCP.
 
     Holds every XML from the suite's report dir (original names), the renamed
@@ -347,14 +362,14 @@ def stage_suite_artifacts(suite, report_dir, junit_dir, k8s_reporter_dir, artifa
         copy2(zip_path, suite_dir)
 
 
-def reset_directories(*paths):
+def reset_directories(*paths: str) -> None:
     """Remove and recreate each directory."""
     for path in paths:
         rmtree(path, ignore_errors=True)
         makedirs(path, exist_ok=True)
 
 
-def parse_arguments():
+def parse_arguments() -> Namespace:
     parser = ArgumentParser(
         description="Collect eco-gotests artifacts on the bastion"
     )
@@ -383,7 +398,7 @@ def parse_arguments():
     return parser.parse_args()
 
 
-def main():
+def main() -> None:
     args = parse_arguments()
     if args.report_junit_dir is not None:
         warning(

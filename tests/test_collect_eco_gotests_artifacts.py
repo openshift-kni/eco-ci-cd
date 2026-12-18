@@ -14,6 +14,8 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import ModuleType
+from typing import Optional, Union
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,7 +76,12 @@ with open(os.path.join(opts["-r"], "report.yaml"), "w", encoding="utf-8") as f:
 """
 
 
-def make_tar(path, files=None, symlinks=None, fifos=None):
+def make_tar(
+    path: Path,
+    files: Optional[dict[str, Union[str, bytes]]] = None,
+    symlinks: Optional[dict[str, str]] = None,
+    fifos: Optional[list[str]] = None,
+) -> None:
     """Build a tar archive with regular files, symlinks and fifo entries."""
     files = files or {}
     symlinks = symlinks or {}
@@ -96,7 +103,7 @@ def make_tar(path, files=None, symlinks=None, fifos=None):
             tf.addfile(info)
 
 
-def read_tar_members(data):
+def read_tar_members(data: bytes) -> dict[str, bytes]:
     """Return {member name: content} for the regular members of a tar."""
     with io.BytesIO(data) as buf, tarfile.open(fileobj=buf) as tf:
         return {
@@ -106,7 +113,7 @@ def read_tar_members(data):
         }
 
 
-def load_script():
+def load_script() -> ModuleType:
     """Import the dash-named script as a module."""
     spec = importlib.util.spec_from_file_location(
         "collect_eco_gotests_artifacts", SCRIPT_PATH
@@ -117,13 +124,13 @@ def load_script():
 
 
 class WriteXmlWithRenamedTestsuitesTest(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.script = load_script()
         tmp = tempfile.TemporaryDirectory(prefix="eco-gotests-rename-")
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
 
-    def test_renames_testsuite_names_and_leaves_source_untouched(self):
+    def test_renames_testsuite_names_and_leaves_source_untouched(self) -> None:
         src = self.base / "report_testrun.xml"
         src.write_text(JUNIT_XML, encoding="utf-8")
         dst = self.base / "out.xml"
@@ -140,18 +147,18 @@ class WriteXmlWithRenamedTestsuitesTest(unittest.TestCase):
 
 
 class CollectionTest(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.script = load_script()
         tmp = tempfile.TemporaryDirectory(prefix="eco-gotests-collect-")
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
 
-    def suite_report_dir(self, suite="oran-provision"):
+    def suite_report_dir(self, suite: str = "oran-provision") -> Path:
         report_dir = self.base / f"eco_gotests_{suite}" / "report"
         report_dir.mkdir(parents=True, exist_ok=True)
         return report_dir
 
-    def make_out_dirs(self):
+    def make_out_dirs(self) -> dict[str, Path]:
         out = {
             "report": self.base / "out" / "junit",
             "k8s_reporter": self.base / "out" / "k8s",
@@ -161,7 +168,7 @@ class CollectionTest(unittest.TestCase):
             path.mkdir(parents=True, exist_ok=True)
         return out
 
-    def test_prepare_report_files_writes_one_renamed_copy(self):
+    def test_prepare_report_files_writes_one_renamed_copy(self) -> None:
         report_dir = self.suite_report_dir()
         junit = report_dir / "oran_suite_test_junit.xml"
         junit.write_text(JUNIT_XML, encoding="utf-8")
@@ -187,7 +194,7 @@ class CollectionTest(unittest.TestCase):
         self.assertIn('testsuites name="oran-provision"', published)
         self.assertIn('testsuite name="oran-provision"', published)
 
-    def test_prepare_report_files_preserves_crlf_line_endings(self):
+    def test_prepare_report_files_preserves_crlf_line_endings(self) -> None:
         report_dir = self.suite_report_dir()
         junit = report_dir / "oran_suite_test_junit.xml"
         original = JUNIT_XML.replace("\n", "\r\n").encode("utf-8")
@@ -202,7 +209,7 @@ class CollectionTest(unittest.TestCase):
         copy = report_out / "oran-provision_suite_test.xml"
         self.assertIn(b"\r\n", copy.read_bytes())
 
-    def test_create_k8sreporter_zip_excludes_xml_only(self):
+    def test_create_k8sreporter_zip_excludes_xml_only(self) -> None:
         report_dir = self.suite_report_dir()
         (report_dir / "events.log").write_text("events\n", encoding="utf-8")
         (report_dir / "sub").mkdir()
@@ -218,7 +225,7 @@ class CollectionTest(unittest.TestCase):
             sorted(names), ["events.log", "oran_pods_specs.log", "sub/extra.log"]
         )
 
-    def test_create_k8sreporter_zip_skipped_without_files(self):
+    def test_create_k8sreporter_zip_skipped_without_files(self) -> None:
         report_dir = self.suite_report_dir()
         (report_dir / "only.xml").write_text("<a/>\n", encoding="utf-8")
         k8s_dir = self.make_out_dirs()["k8s_reporter"]
@@ -227,7 +234,7 @@ class CollectionTest(unittest.TestCase):
 
         self.assertEqual(list(k8s_dir.iterdir()), [])
 
-    def test_stage_suite_artifacts(self):
+    def test_stage_suite_artifacts(self) -> None:
         report_dir = self.suite_report_dir()
         (report_dir / "oran_suite_test_junit.xml").write_text(JUNIT_XML, encoding="utf-8")
         (report_dir / "report_testrun.xml").write_text(
@@ -263,7 +270,7 @@ class CollectionTest(unittest.TestCase):
         self.assertTrue((suite_dir / "oran-provision_k8sreporter.zip").exists())
         self.assertFalse(list(suite_dir.glob("*.log")))
 
-    def test_prepare_report_files_skips_missing_ginkgo_report(self):
+    def test_prepare_report_files_skips_missing_ginkgo_report(self) -> None:
         report_dir = self.suite_report_dir()
         (report_dir / "report_testrun.xml").write_text(
             '<testsuites name="polarion-old"/>\n', encoding="utf-8"
@@ -276,7 +283,7 @@ class CollectionTest(unittest.TestCase):
 
         self.assertEqual(list(out["report"].iterdir()), [])
 
-    def test_prepare_report_files_uses_single_ginkgo_destination(self):
+    def test_prepare_report_files_uses_single_ginkgo_destination(self) -> None:
         # With several *suite_test_junit.xml matches, only the first is used
         # and a single destination file is produced.
         report_dir = self.suite_report_dir()
@@ -297,18 +304,20 @@ class CollectionTest(unittest.TestCase):
 class MustGatherSanitationTest(unittest.TestCase):
     """Sanitation of oran-must-gather.tar at the k8sreporter zip boundary."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.script = load_script()
         tmp = tempfile.TemporaryDirectory(prefix="eco-gotests-mgc-")
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
 
-    def suite_report_dir(self, suite="oran-provision"):
+    def suite_report_dir(self, suite: str = "oran-provision") -> Path:
         report_dir = self.base / f"eco_gotests_{suite}" / "report"
         report_dir.mkdir(parents=True, exist_ok=True)
         return report_dir
 
-    def provision_cleaner(self, suite="oran-provision", body=FAKE_CLEANER):
+    def provision_cleaner(
+        self, suite: str = "oran-provision", body: str = FAKE_CLEANER
+    ) -> Path:
         suite_dir = self.base / f"eco_gotests_{suite}"
         suite_dir.mkdir(parents=True, exist_ok=True)
         cleaner = suite_dir / "must-gather-clean"
@@ -316,22 +325,22 @@ class MustGatherSanitationTest(unittest.TestCase):
         cleaner.chmod(0o755)
         return cleaner
 
-    def make_k8s_dir(self):
+    def make_k8s_dir(self) -> Path:
         k8s_dir = self.base / "out" / "k8s"
         k8s_dir.mkdir(parents=True, exist_ok=True)
         return k8s_dir
 
     @staticmethod
-    def zip_members(zip_path):
+    def zip_members(zip_path: Path) -> list[str]:
         with zipfile.ZipFile(zip_path) as zf:
             return sorted(zf.namelist())
 
     @staticmethod
-    def zip_member(zip_path, name):
+    def zip_member(zip_path: Path, name: str) -> bytes:
         with zipfile.ZipFile(zip_path) as zf:
             return zf.read(name)
 
-    def test_tar_sanitized_before_entering_zip(self):
+    def test_tar_sanitized_before_entering_zip(self) -> None:
         report_dir = self.suite_report_dir()
         tar_path = report_dir / "oran-must-gather.tar"
         make_tar(tar_path, files={"logs/app.log": MGC_LOG_CONTENT,
@@ -367,7 +376,7 @@ class MustGatherSanitationTest(unittest.TestCase):
             ["events.log", "oran-must-gather.tar", "oran_suite_test_junit.xml"],
         )
 
-    def test_failed_cleaner_omits_tar_keeps_diagnostics(self):
+    def test_failed_cleaner_omits_tar_keeps_diagnostics(self) -> None:
         report_dir = self.suite_report_dir()
         make_tar(report_dir / "oran-must-gather.tar",
                  files={"logs/app.log": MGC_LOG_CONTENT})
@@ -390,7 +399,7 @@ class MustGatherSanitationTest(unittest.TestCase):
         )
         self.assertFalse(any("PRIVATE" in message for message in logs.output))
 
-    def test_uncleanable_only_tar_publishes_no_zip(self):
+    def test_uncleanable_only_tar_publishes_no_zip(self) -> None:
         report_dir = self.suite_report_dir()
         make_tar(report_dir / "oran-must-gather.tar",
                  files={"logs/app.log": MGC_LOG_CONTENT})
@@ -406,7 +415,7 @@ class MustGatherSanitationTest(unittest.TestCase):
 
         self.assertEqual(list((self.base / "out" / "k8s").iterdir()), [])
 
-    def test_missing_cleaner_omits_tar(self):
+    def test_missing_cleaner_omits_tar(self) -> None:
         report_dir = self.suite_report_dir()
         make_tar(report_dir / "oran-must-gather.tar",
                  files={"logs/app.log": MGC_LOG_CONTENT})
@@ -423,7 +432,7 @@ class MustGatherSanitationTest(unittest.TestCase):
             any("binary not found" in message for message in logs.output)
         )
 
-    def test_timed_out_cleaner_omits_tar(self):
+    def test_timed_out_cleaner_omits_tar(self) -> None:
         report_dir = self.suite_report_dir()
         make_tar(report_dir / "oran-must-gather.tar",
                  files={"logs/app.log": MGC_LOG_CONTENT})
@@ -440,7 +449,7 @@ class MustGatherSanitationTest(unittest.TestCase):
             any("must-gather cleaning failed" in message for message in logs.output)
         )
 
-    def test_unsafe_tar_entries_not_extracted(self):
+    def test_unsafe_tar_entries_not_extracted(self) -> None:
         report_dir = self.suite_report_dir()
         tar_path = report_dir / "oran-must-gather.tar"
         make_tar(
@@ -466,7 +475,7 @@ class MustGatherSanitationTest(unittest.TestCase):
         self.assertEqual(tar_path.read_bytes(), original)
         self.assertTrue(any("3 unsafe" in message for message in logs.output))
 
-    def test_safe_member_name_validation(self):
+    def test_safe_member_name_validation(self) -> None:
         safe = self.script._safe_member_name
         self.assertEqual(safe("logs/app.log"), "logs/app.log")
         self.assertEqual(safe("./logs/app.log"), "logs/app.log")
@@ -478,7 +487,7 @@ class MustGatherSanitationTest(unittest.TestCase):
         self.assertIsNone(safe("a\\b"))
         self.assertIsNone(safe(""))
 
-    def test_zip_write_failure_propagates(self):
+    def test_zip_write_failure_propagates(self) -> None:
         # Zip I/O errors must reach the existing per-suite failure path in
         # main(); only failures while building the cleaned tar are contained.
         report_dir = self.suite_report_dir()
@@ -493,7 +502,7 @@ class MustGatherSanitationTest(unittest.TestCase):
                     "oran-provision", str(report_dir), str(self.make_k8s_dir())
                 )
 
-    def test_scratch_cleanup_failure_does_not_fail_run(self):
+    def test_scratch_cleanup_failure_does_not_fail_run(self) -> None:
         # A cleanup failure after a successful clean must stay contained:
         # the cleaned tar is published, the warning carries no path or
         # error text, and the real scratch dir is still removed.
@@ -504,7 +513,7 @@ class MustGatherSanitationTest(unittest.TestCase):
         self.provision_cleaner()
 
         class loud_stack(self.script.ExitStack):
-            def close(self):
+            def close(self) -> None:
                 super().close()
                 raise OSError("cleanup boom")
 
@@ -525,13 +534,13 @@ class MustGatherSanitationTest(unittest.TestCase):
 
 
 class MainTest(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.script = load_script()
         tmp = tempfile.TemporaryDirectory(prefix="eco-gotests-main-")
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
 
-    def run_main(self, suites):
+    def run_main(self, suites: str) -> None:
         out = self.base / "out"
         argv = [
             "collect-eco-gotests-artifacts.py",
@@ -544,7 +553,7 @@ class MainTest(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv):
             return self.script.main()
 
-    def test_failure_in_one_suite_does_not_block_others(self):
+    def test_failure_in_one_suite_does_not_block_others(self) -> None:
         good = self.base / "eco_gotests_good" / "report"
         good.mkdir(parents=True)
         (good / "good_suite_test_junit.xml").write_text(JUNIT_XML, encoding="utf-8")
@@ -578,7 +587,7 @@ class MainTest(unittest.TestCase):
         self.assertTrue((staged / "report_testrun.xml").exists())
         self.assertTrue((staged / "good_k8sreporter.zip").exists())
 
-    def test_deprecated_report_junit_dir_warns(self):
+    def test_deprecated_report_junit_dir_warns(self) -> None:
         out = self.base / "out"
 
         with self.assertLogs(level="WARNING") as logs:
@@ -599,7 +608,7 @@ class MainTest(unittest.TestCase):
 
         self.assertTrue(any("ignored" in message for message in logs.output))
 
-    def test_deprecated_report_portal_dir_warns(self):
+    def test_deprecated_report_portal_dir_warns(self) -> None:
         out = self.base / "out"
 
         with self.assertLogs(level="WARNING") as logs:
@@ -620,7 +629,7 @@ class MainTest(unittest.TestCase):
 
         self.assertTrue(any("ignored" in message for message in logs.output))
 
-    def test_oran_label_runs_publish_distinct_reports(self):
+    def test_oran_label_runs_publish_distinct_reports(self) -> None:
         # O-RAN runs the same eco-gotests feature several times with different
         # label filters, so every run writes an identically named
         # oran_suite_test_junit.xml into its own report dir.
@@ -649,18 +658,18 @@ class MainTest(unittest.TestCase):
             self.assertIn(f'testsuites name="{feature}"', content)
             self.assertIn(f'testsuite name="{feature}"', content)
 
-    def test_duplicate_suite_names_are_rejected(self):
+    def test_duplicate_suite_names_are_rejected(self) -> None:
         with self.assertLogs(level="ERROR") as logs:
             with self.assertRaises(SystemExit) as ctx:
                 self.run_main("oran-provision oran-provision")
         self.assertEqual(ctx.exception.code, 1)
         self.assertTrue(any("Duplicate suite names" in m for m in logs.output))
 
-    def test_missing_report_dir_is_skipped(self):
+    def test_missing_report_dir_is_skipped(self) -> None:
         self.run_main("no-such-suite")  # must not raise
         self.assertEqual(list((self.base / "out" / "junit").iterdir()), [])
 
-    def provision_cleaner(self, suite, body=FAKE_CLEANER):
+    def provision_cleaner(self, suite: str, body: str = FAKE_CLEANER) -> Path:
         suite_dir = self.base / f"eco_gotests_{suite}"
         suite_dir.mkdir(parents=True, exist_ok=True)
         cleaner = suite_dir / "must-gather-clean"
@@ -668,7 +677,7 @@ class MainTest(unittest.TestCase):
         cleaner.chmod(0o755)
         return cleaner
 
-    def test_main_sanitizes_must_gather_tar(self):
+    def test_main_sanitizes_must_gather_tar(self) -> None:
         report_dir = self.base / "eco_gotests_oran-provision" / "report"
         report_dir.mkdir(parents=True)
         make_tar(report_dir / "oran-must-gather.tar",
@@ -697,7 +706,7 @@ class MainTest(unittest.TestCase):
             (self.base / "out" / "junit" / "oran-provision_suite_test.xml").exists()
         )
 
-    def test_main_cleaning_failure_does_not_fail_run(self):
+    def test_main_cleaning_failure_does_not_fail_run(self) -> None:
         report_dir = self.base / "eco_gotests_oran-provision" / "report"
         report_dir.mkdir(parents=True)
         make_tar(report_dir / "oran-must-gather.tar",
@@ -718,7 +727,7 @@ class MainTest(unittest.TestCase):
             (self.base / "out" / "junit" / "oran-provision_suite_test.xml").exists()
         )
 
-    def test_main_scratch_allocation_failure_does_not_fail_run(self):
+    def test_main_scratch_allocation_failure_does_not_fail_run(self) -> None:
         # Scratch allocation is part of protected sanitation preparation:
         # a full or unwritable temp filesystem must omit the tar without
         # failing the suite or leaking the OS error text.

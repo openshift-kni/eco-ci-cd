@@ -1,0 +1,34 @@
+---
+# Collect only this Prow build's SNO reports. Do not use the shared MNO /tmp
+# directories or delete/overwrite reports retained on the bastion.
+- name: Collect SNO networking JUnit reports
+  hosts: bastion
+  gather_facts: false
+  tasks:
+    - name: Require run-scoped SNO report paths
+      ansible.builtin.assert:
+        that:
+          - sno_metrics_workdir is match('^/home/telcov10n/project/sno-network-metrics-prow/[1-9][0-9]*-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+          - cnf_test_dir is match('^/home/telcov10n/project/sno-cnf-tests-prow/[1-9][0-9]*-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+          - sno_artifact_dir is match('^/[^ ]+$')
+
+    - name: Check each run-scoped JUnit report
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      loop:
+        - {name: metrics, path: "{{ sno_metrics_workdir }}/report/nmd_sno_default_interface.xml"}
+        - {name: cnf, path: "{{ cnf_test_dir }}/junit/junit_cnftests.xml"}
+      register: sno_reports
+
+    - name: Fetch available JUnit reports without hiding failed suites
+      no_log: true
+      when:
+        - item.stat.isreg | default(false)
+        - item.stat.size | default(0) > 0
+      ansible.builtin.fetch:
+        src: "{{ item.item.path }}"
+        dest: "{{ sno_artifact_dir }}/junit_{{ item.item.name }}.xml"
+        flat: true
+      loop: "{{ sno_reports.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"

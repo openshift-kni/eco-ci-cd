@@ -1,0 +1,26 @@
+---
+# Keep the existing operator installer and pass the Prow JSON selection as an
+# Ansible value; do not parse or interpolate operator JSON in a shell command.
+- name: Validate the SNO operator selection
+  hosts: bastion
+  gather_facts: false
+  vars:
+    sno_operators: "{{ lookup('env', 'OPERATORS') | from_json }}"
+  tasks:
+    - name: Require the 4.22 spoke operators plus MetalLB for CNF tests
+      ansible.builtin.assert:
+        that:
+          - sno_operators | length == 6
+          - >-
+            sno_operators | map(attribute='name') | list | sort == [
+              'cluster-logging', 'local-storage-operator',
+              'metallb-operator', 'ptp-operator', 'sriov-fec',
+              'sriov-network-operator']
+          - kubeconfig == '/home/telcov10n/project/generated/kni-qe-136/auth/kubeconfig'
+
+- name: Mirror and install the reviewed SNO operators
+  import_playbook: ../deploy-ocp-operators.yml
+  vars:
+    operators: "{{ lookup('env', 'OPERATORS') | from_json }}"
+    ocp_operator_mirror_skip_internal_registry_cleanup: true
+    ocp_operator_mirror_tls_verify: true

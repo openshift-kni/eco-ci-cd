@@ -18,6 +18,8 @@
 # - Listing CNF test image versions and extracts specific version
 # - Listing dpdk-base image versions and extracts specific version
 # - Preparing execution shell scripts
+# - Optionally, for SNO, running the existing CNF suites with
+#   MultiNetworkPolicy fixtures isolated from the remaining integration tests.
 
 # Requirements:
 # - OpenShift cluster
@@ -43,6 +45,10 @@
 # cnf_interfaces                    # string: List of CNF SR-IOV interfaces to be tested, separated by ','
 # cnf_test_perf_test_profile        # string: Name of the pre-installed performance profile
 # cnf_tests_skip                    # string: List of tests cases to be skiped
+# cnf_execute_tests_in_playbook     # bool: opt-in SNO execution inside Ansible (default false)
+# cnf_isolate_multinetworkpolicy    # bool: isolate SNO MNP fixtures before other suites (default false)
+# SNO execution requires a build-scoped cnf_test_dir, a Ready single-node
+# master/worker cluster, and a comma-separated list of SR-IOV test interfaces.
 
 - name: Set up cnf-tests project
   hosts: bastion
@@ -56,7 +62,110 @@
     features: "sctp"
     role_worker_cnf: "workercnf"
     cluster_disconnected: false
+    cnf_execute_tests_in_playbook: false
+    cnf_isolate_multinetworkpolicy: false
   tasks:
+
+    - name: Validate the optional SNO test execution request before preparation
+      when: cnf_execute_tests_in_playbook | bool or cnf_isolate_multinetworkpolicy | bool
+      ansible.builtin.assert:
+        that:
+          - cnf_execute_tests_in_playbook | bool
+          - cnf_isolate_multinetworkpolicy | bool
+          - features.split('|') | difference(['sctp', 'sriov', 'dpdk', 'vrf', 'ovs_qos', 'metallb', 'multinetworkpolicy']) | length == 0
+          - "'sctp' in features.split('|')"
+          - kubeconfig is defined
+          - kubeconfig is match('^/\S+$')
+          - cnf_interfaces | default('') | length > 0
+          - cnf_interfaces.split(',') | length == cnf_interfaces.split(',') | unique | list | length
+          - >-
+            cnf_interfaces.split(',') | reject('match', '^[a-zA-Z0-9_.-]{1,15}$') |
+            list | length == 0
+          - role_worker_cnf is match('^[a-z0-9][a-z0-9-]{0,62}$')
+          - cnftests_git_dest is match('^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')
+          - "'..' not in cnftests_git_dest"
+          - >-
+            cnf_test_dir is match('^/(?:[a-zA-Z0-9_.-]+/)+' ~
+              '[1-9][0-9]*-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+          - "'..' not in cnf_test_dir.split('/')"
+        fail_msg: SNO execution requires a safe run-scoped directory and explicit SR-IOV test interfaces.
+
+    - name: Validate the opt-in SNO cluster before test preparation
+      when: cnf_execute_tests_in_playbook | bool and cnf_isolate_multinetworkpolicy | bool
+      block:
+        - name: Read the opt-in SNO nodes before test preparation
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Node
+          environment:
+            K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
+          register: cnf_sno_nodes
+
+        - name: Read the built-in master pool before test preparation
+          kubernetes.core.k8s_info:
+            api_version: machineconfiguration.openshift.io/v1
+            kind: MachineConfigPool
+            name: master
+          environment:
+            K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
+          register: cnf_sno_master_pool
+
+        - name: Require a healthy one-node master and worker SNO
+          ansible.builtin.assert:
+            that:
+              - cnf_sno_nodes.resources | length == 1
+              - "'node-role.kubernetes.io/master' in cnf_sno_nodes.resources[0].metadata.labels"
+              - "'node-role.kubernetes.io/worker' in cnf_sno_nodes.resources[0].metadata.labels"
+              - "('node-role.kubernetes.io/' ~ role_worker_cnf) in cnf_sno_nodes.resources[0].metadata.labels"
+              - "'k8s.ovn.org/l3-gateway-config' in cnf_sno_nodes.resources[0].metadata.annotations"
+              - >-
+                (cnf_sno_nodes.resources[0].metadata.annotations['k8s.ovn.org/l3-gateway-config'] |
+                from_json).default['mac-address'] | default('') | length > 0
+              - >-
+                cnf_sno_nodes.resources[0].status.conditions |
+                selectattr('type', 'equalto', 'Ready') |
+                selectattr('status', 'equalto', 'True') | list | length == 1
+              - cnf_sno_master_pool.resources | length == 1
+              - cnf_sno_master_pool.resources[0].status.machineCount | int == 1
+              - cnf_sno_master_pool.resources[0].status.readyMachineCount | int == 1
+              - cnf_sno_master_pool.resources[0].status.updatedMachineCount | int == 1
+              - cnf_sno_master_pool.resources[0].status.degradedMachineCount | int == 0
+            fail_msg: SNO execution requires one Ready master/worker node in the healthy built-in master pool.
+
+        - name: Save the validated SNO node name for the included execution tasks
+          ansible.builtin.set_fact:
+            cnf_sno_node_name: "{{ cnf_sno_nodes.resources[0].metadata.name }}"
+
+        - name: Inspect SR-IOV node state for the explicitly selected test interfaces
+          kubernetes.core.k8s_info:
+            api_version: sriovnetwork.openshift.io/v1
+            kind: SriovNetworkNodeState
+            namespace: openshift-sriov-network-operator
+            name: "{{ cnf_sno_node_name }}"
+          environment:
+            K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
+          register: cnf_sno_sriov_state
+
+        - name: Require selected SR-IOV PFs to exist and support VFs
+          ansible.builtin.assert:
+            that:
+              - cnf_sno_sriov_state.resources | length == 1
+              - >-
+                cnf_sno_sriov_state.resources[0].status.interfaces |
+                selectattr('name', 'equalto', item) |
+                selectattr('totalvfs', 'defined') |
+                map(attribute='totalvfs') | map('int') | select('gt', 0) |
+                list | length == 1
+              - >-
+                cnf_sno_sriov_state.resources[0].status.interfaces |
+                selectattr('name', 'equalto', item) |
+                map(attribute='mac') | map('lower') | list | first | default('') !=
+                (cnf_sno_nodes.resources[0].metadata.annotations['k8s.ovn.org/l3-gateway-config'] |
+                from_json).default['mac-address'] | lower
+            fail_msg: >-
+              Selected interface {{ item }} must be an SR-IOV-capable test PF,
+              not the node's OVN management gateway interface.
+          loop: "{{ cnf_interfaces.split(',') if cnf_execute_tests_in_playbook | bool and cnf_isolate_multinetworkpolicy | bool else [] }}"
 
     - name: Gather cluster network information
       register: cluster_info
@@ -76,6 +185,14 @@
     - name: Print cluster version
       ansible.builtin.debug:
         msg: "Cluster version: {{ version }}"
+
+    - name: Require the source-based test runner for SNO execution
+      when: cnf_execute_tests_in_playbook | bool and cnf_isolate_multinetworkpolicy | bool
+      ansible.builtin.assert:
+        that:
+          - ocp_major_version | int > 4 or (ocp_major_version | int == 4 and ocp_minor_version | int >= 15)
+          - cnf_test_git_ref | default('') is match('^[0-9a-f]{40}$')
+        fail_msg: Opt-in SNO execution requires OCP 4.15+ and an explicit pinned 40-character source revision.
 
     - name: Wait for all MachineConfigPools to finish updating
       environment:
@@ -222,6 +339,7 @@
       when: (ocp_minor_version | int >= 15 and ocp_major_version | int == 4) or ocp_major_version | int > 4
       block:
         - name: Clone cnf-feature-deploy project
+          when: not (cnf_execute_tests_in_playbook | bool and cnf_isolate_multinetworkpolicy | bool)
           block:
             - name: Git clone cnf-feature-deploy repo specific branch
               ansible.builtin.git:
@@ -252,12 +370,22 @@
               delay: 5
               until: cnftests_master_git_clone is not failed
 
+        - name: Clone the pinned native SNO CNF test revision
+          when: cnf_execute_tests_in_playbook | bool and cnf_isolate_multinetworkpolicy | bool
+          ansible.builtin.git:
+            repo: "{{ cnf_test_repo }}"
+            dest: "{{ cnf_test_dir }}/{{ cnftests_git_dest }}"
+            version: "{{ cnf_test_git_ref }}"
+            force: true
+            update: true
+            recursive: true
+
         - name: Install Ginkgo v2
           changed_when: false
           ansible.builtin.shell: |
             go install {{ ginkgo_link | default('github.com/onsi/ginkgo/v2/ginkgo@v2.23.3') }}
           environment:
-            PATH: "/usr/local/go/bin:{{ ansible_env.PATH }}"
+            PATH: "{{ cnf_sno_go_bin | default('/usr/local/go/bin') }}:{{ ansible_env.PATH }}"
 
         - name: Get branch information from MetalLB project
           ansible.builtin.uri:
@@ -295,7 +423,7 @@
             METALLB_OPERATOR_TARGET_COMMIT: "{{ dynamic_metallb_branch }}"
             SRIOV_NETWORK_OPERATOR_TARGET_COMMIT: "{{ dynamic_sriov_branch }}"
             CLUSTER_NODE_TUNING_OPERATOR_TARGET_COMMIT: "{{ dynamic_tuning_branch }}"
-            PATH: "/usr/local/go/bin:{{ ansible_env.PATH }}"
+            PATH: "{{ cnf_sno_go_bin | default('/usr/local/go/bin') }}:{{ ansible_env.PATH }}"
           ansible.builtin.shell: |
             git submodule update --init --force
             cnf-tests/hack/init-git-submodules.sh
@@ -318,22 +446,12 @@
               - "{{ container_registry }}/dpdk-base-rhel{{ dpdk_tests_rhel }}:v{{ containers_version }}"
               - "{{ container_registry }}/cnf-tests-rhel{{ cnf_tests_rhel }}:v{{ containers_version }}"
 
-        - name: Mirror workload images to disconnected registry
-          when: cluster_disconnected
-          ansible.builtin.command:
-            cmd: >-
-              skopeo copy --all --retry-times=5 --dest-tls-verify=false
-              docker://quay.io/container-perf-tools/{{ item }}:latest
-              docker://{{
-              disconnected_registry_url }}:{{
-              disconnected_registry_port }}/container-perf-tools/{{ item }}:latest
-          changed_when: true
-          loop:
-            - oslat
-            - stress-ng
-
         - name: Prepare execute shell script
           ansible.builtin.template:
-            src: run_cnf_tests.j2
+            src: "{{ 'run_cnf_tests_sno.j2' if cnf_execute_tests_in_playbook | bool and cnf_isolate_multinetworkpolicy | bool else 'run_cnf_tests.j2' }}"
             dest: "{{ cnf_test_dir }}/{{ cnftests_git_dest }}/cnf-tests-run.sh"
             mode: "0764"
+
+    - name: Execute the original suites with isolated SNO MultiNetworkPolicy fixtures
+      when: cnf_execute_tests_in_playbook | bool and cnf_isolate_multinetworkpolicy | bool
+      ansible.builtin.include_tasks: tasks/run-cnf-tests-sno.yaml

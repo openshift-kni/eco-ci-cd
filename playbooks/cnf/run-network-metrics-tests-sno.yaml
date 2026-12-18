@@ -1,0 +1,36 @@
+---
+# Run only the two reviewed default-interface NetworkMetricsDaemon tests on SNO.
+# The preparer refuses to overwrite a prior run and renders a focused runner;
+# this playbook retains its JUnit on the bastion even when the suite fails.
+- name: Prepare the focused SNO network metrics tests
+  import_playbook: prepare-network-metrics-tests-sno.yaml
+
+- name: Run the focused SNO network metrics tests
+  hosts: bastion
+  gather_facts: false
+  vars:
+    sno_metrics_workdir: /home/telcov10n/project/sno-network-metrics
+  tasks:
+    - name: Execute the prepared default-interface runner
+      no_log: true
+      ansible.builtin.command:
+        argv:
+          - "{{ sno_metrics_workdir }}/run-default-interface.sh"
+      register: sno_metrics_execution
+      changed_when: true
+      failed_when: false
+
+    - name: Check the run-scoped JUnit report
+      ansible.builtin.stat:
+        path: "{{ sno_metrics_workdir }}/report/nmd_sno_default_interface.xml"
+      register: sno_metrics_junit
+
+    - name: Require the suite to pass and produce a nonempty JUnit report
+      ansible.builtin.assert:
+        that:
+          - sno_metrics_execution.rc == 0
+          - sno_metrics_junit.stat.isreg | default(false)
+          - sno_metrics_junit.stat.size | default(0) > 0
+        fail_msg: >-
+          Focused SNO network metrics tests failed or produced no JUnit report;
+          inspect {{ sno_metrics_workdir }}/report on the bastion.

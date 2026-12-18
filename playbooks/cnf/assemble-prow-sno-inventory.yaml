@@ -1,0 +1,35 @@
+---
+# Assemble the same per-group/per-host Secret mounts used by CNF RAN Prow
+# into a private Ansible inventory. Each CI step has its own container; never
+# pass inventory files through SHARED_DIR or print secret values in logs.
+- name: Assemble mounted SNO Prow inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    sno_inventory_dir: /eco-ci-cd/inventories/ocp-deployment
+    sno_inventory_include_master: false
+    sno_inventory_entries:
+      - {type: group, name: all, mount: /var/group_variables/common/all}
+      - {type: group, name: bastions, mount: /var/group_variables/common/bastions}
+      - {type: host, name: bastion, mount: /var/host_variables/kni-qe-136/bastion}
+    sno_master_inventory_entries:
+      - {type: group, name: nodes, mount: /var/group_variables/kni-qe-136/nodes}
+      - {type: group, name: masters, mount: /var/group_variables/kni-qe-136/masters}
+      - {type: host, name: master0, mount: /var/host_variables/kni-qe-136/master0}
+  tasks:
+    - name: Create private group and host variables directories
+      ansible.builtin.file:
+        path: "{{ sno_inventory_dir }}/{{ item }}_vars"
+        state: directory
+        mode: '0700'
+      loop:
+        - group
+        - host
+
+    - name: Assemble only the credentials mounted for this step
+      ansible.builtin.include_tasks: tasks/write-prow-sno-vars.yaml
+      loop: "{{ sno_inventory_entries + (sno_master_inventory_entries if sno_inventory_include_master | bool else []) }}"
+      loop_control:
+        loop_var: sno_inventory_entry
+        label: "{{ sno_inventory_entry.type }}/{{ sno_inventory_entry.name }}"

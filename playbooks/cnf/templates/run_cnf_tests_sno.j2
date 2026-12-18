@@ -1,0 +1,31 @@
+#!/bin/bash
+
+export KUBECONFIG="{{ kubeconfig }}"
+export PATH="/usr/local/go/bin:{{ ansible_env.HOME }}/go/bin:$PATH"
+export IMAGE_REGISTRY="{{ container_registry }}/"
+export CNF_TESTS_IMAGE="cnf-tests-rhel{{ cnf_tests_rhel }}:v{{ containers_version }}"
+export DPDK_TESTS_IMAGE="dpdk-base-rhel{{ dpdk_tests_rhel }}:v{{ containers_version }}"
+export XT_U32TEST_HAS_NON_CNF_WORKERS={{ xt_u32test_host_non_cnf_workers | default('false') }}
+{% set ginkgo_params = '--timeout=24h -v' %}
+{% if ginkgo_additional_params is defined and ginkgo_additional_params | length > 0 %}
+{% set ginkgo_params = ginkgo_params ~ ' ' ~ ginkgo_additional_params %}
+{% endif %}
+export GINKGO_PARAMS={{ ginkgo_params | quote }}
+export FEATURES="{{ features }}"
+export ROLE_WORKER_CNF="{{ role_worker_cnf }}"
+export TESTS_REPORTS_PATH="{{ cnf_test_dir }}/junit"
+export NODES_SELECTOR="node-role.kubernetes.io/{{ role_worker_cnf }}="
+export SCTPTEST_HAS_NON_CNF_WORKERS="{{ sctp_host_non_cnf_workers | default(false) | string | lower }}"
+{% set tests_skip = cnf_tests_skip | default('') %}
+{% if tests_skip %}
+export SKIP_TESTS={{ tests_skip | quote }}
+{% endif %}
+{% if oo_install_ns is defined and oo_install_ns | length > 0 %}
+export OO_INSTALL_NAMESPACE="{{ oo_install_ns }}"
+{% endif %}
+export SRIOV_NODE_AND_DEVICE_NAME_FILTER="^{{ cnf_sno_node_name | regex_escape }}:({{ cnf_interfaces.split(',') | map('regex_escape') | join('|') }})$"
+{% if cnf_test_perf_test_profile is defined and cnf_test_perf_test_profile | length > 0 %}
+export PERF_TEST_PROFILE="{{ cnf_test_perf_test_profile }}"
+{% endif %}
+
+make functests

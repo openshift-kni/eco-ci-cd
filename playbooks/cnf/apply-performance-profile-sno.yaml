@@ -1,0 +1,98 @@
+---
+# Apply the reviewed SNO CNF profile after a fresh install, without replacing
+# a previously installed profile with a different spec. The scheduling role
+# workercnf is configured separately and never becomes a MachineConfigPool.
+- name: Apply and verify the kni-qe-136 CNF PerformanceProfile
+  hosts: bastion
+  gather_facts: false
+  vars:
+    sno_profile: "{{ lookup('file', 'files/cnf-networking-sno-performance-profile.yaml') | from_yaml }}"
+  environment:
+    K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
+  tasks:
+    - name: Require the expected kubeconfig and cluster identity
+      ansible.builtin.assert:
+        that:
+          - kubeconfig == '/home/telcov10n/project/generated/kni-qe-136/auth/kubeconfig'
+          - sno_profile.metadata.name == 'openshift-node-performance-profile'
+          - "sno_profile.spec.machineConfigPoolSelector == {'pools.operator.machineconfiguration.openshift.io/master': ''}"
+
+    - name: Read SNO nodes
+      no_log: true
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Node
+      register: sno_profile_nodes
+
+    - name: Read the master pool
+      kubernetes.core.k8s_info:
+        api_version: machineconfiguration.openshift.io/v1
+        kind: MachineConfigPool
+        name: master
+      register: sno_profile_master
+
+    - name: Require a single Ready master and a settled built-in pool
+      ansible.builtin.assert:
+        that:
+          - sno_profile_nodes.resources | length == 1
+          - sno_profile_nodes.resources[0].metadata.name == 'master0'
+          - sno_profile_nodes.resources[0].status.capacity.cpu | int == 112
+          - "'node-role.kubernetes.io/master' in sno_profile_nodes.resources[0].metadata.labels"
+          - "'node-role.kubernetes.io/worker' in sno_profile_nodes.resources[0].metadata.labels"
+          - >-
+            sno_profile_nodes.resources[0].status.conditions |
+            selectattr('type', 'equalto', 'Ready') |
+            selectattr('status', 'equalto', 'True') | list | length == 1
+          - sno_profile_master.resources | length == 1
+          - sno_profile_master.resources[0].status.machineCount | int == 1
+          - sno_profile_master.resources[0].status.readyMachineCount | int == 1
+          - sno_profile_master.resources[0].status.updatedMachineCount | int == 1
+          - sno_profile_master.resources[0].status.degradedMachineCount | int == 0
+
+    - name: Read any installed CNF profile
+      kubernetes.core.k8s_info:
+        api_version: performance.openshift.io/v2
+        kind: PerformanceProfile
+        name: openshift-node-performance-profile
+      register: sno_existing_profile
+
+    - name: Refuse to replace an existing different PerformanceProfile
+      ansible.builtin.assert:
+        that:
+          - sno_existing_profile.resources | length <= 1
+          - sno_existing_profile.resources | length == 0 or sno_existing_profile.resources[0].spec == sno_profile.spec
+        fail_msg: The existing SNO PerformanceProfile differs from the approved manifest; refusing to change it.
+
+    - name: Apply the approved profile only on a fresh cluster
+      when: sno_existing_profile.resources | length == 0
+      kubernetes.core.k8s:
+        state: present
+        definition: "{{ sno_profile }}"
+
+    - name: Wait for profile and master pool to settle
+      kubernetes.core.k8s_info:
+        api_version: performance.openshift.io/v2
+        kind: PerformanceProfile
+        name: openshift-node-performance-profile
+      register: sno_profile_status
+      until: >-
+        sno_profile_status.resources | length == 1 and
+        (sno_profile_status.resources[0].status.conditions | default([]) |
+         selectattr('type', 'equalto', 'Available') |
+         selectattr('status', 'equalto', 'True') | list | length) == 1
+      retries: 90
+      delay: 30
+
+    - name: Wait for the single master to finish updating
+      kubernetes.core.k8s_info:
+        api_version: machineconfiguration.openshift.io/v1
+        kind: MachineConfigPool
+        name: master
+      register: sno_profile_updated_pool
+      until: >-
+        sno_profile_updated_pool.resources | length == 1 and
+        sno_profile_updated_pool.resources[0].status.readyMachineCount | int == 1 and
+        sno_profile_updated_pool.resources[0].status.updatedMachineCount | int == 1 and
+        sno_profile_updated_pool.resources[0].status.degradedMachineCount | int == 0
+      retries: 90
+      delay: 30

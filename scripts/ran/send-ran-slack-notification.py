@@ -42,6 +42,12 @@ def construct_message(args):
         section += f"\nSent to Report Portal: {args.reportportal_url_standard}"
         sections.append(section)
 
+    # ARM MNO section
+    if args.reportportal_url_arm_mno:
+        section = "\n*ARM MNO*\n____________"
+        section += f"\nSent to Report Portal: {args.reportportal_url_arm_mno}"
+        sections.append(section)
+
     # TWO SNO section
     if args.reportportal_url_two_sno:
         section = "\n*Two SNO*\n____________"
@@ -132,6 +138,7 @@ def parse_arguments():
     parser.add_argument("--job-url", required=True, help="Prow job URL for 'more info' link")
     parser.add_argument("--reportportal-url-3node", required=False, help="Report Portal URL for 3-node")
     parser.add_argument("--reportportal-url-standard", required=False, help="Report Portal URL for standard")
+    parser.add_argument("--reportportal-url-arm-mno", required=False, help="Report Portal URL for ARM MNO")
     parser.add_argument("--reportportal-url-two-sno", required=False, help="Report Portal URL for Two SNO")
     parser.add_argument("--reportportal-url-ptp-sno", required=False, help="Report Portal URL for PTP SNO")
     parser.add_argument("--reportportal-url-ptp-gm", required=False, help="Report Portal URL for PTP GM")

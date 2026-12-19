@@ -5,6 +5,8 @@
 # This playbook:
 #   1. Checks hypervisor time synchronization to clock.redhat.com, repairing chronyd
 #      if needed before creating BMC secrets and the spoke pull secret on the hub.
+#      Skipped automatically on bare-metal-only sites, which have no hypervisor host
+#      (see sync_hypervisor_clock below).
 #   2. Resolves the hub OCP version and creates a ClusterImageSet pointing to the
 #      pre-mirrored release image in the disconnected registry (digest format).
 #   3. Mirrors the ironic-agent image; for arch=multi, fetches the current ARM64
@@ -21,10 +23,27 @@
 #
 # MNO specifics:
 #   - Requires inventory group `masters`; `workers` is optional.
-#   - Creates one <short-hostname>-bmc-secret per node from that node's host_vars:
-#     hostname, bmc_user, and bmc_password. ZTP manifests must reference these names.
-#   - Creates <spoke_cluster>-pull-secret from the hub's pull secret, adding the
-#     currently hard-coded bastion.kni-qe-130 registry authentication alias.
+#   - BMC secret naming depends on the size of the `masters` group:
+#     * more than one master: one <short-hostname>-bmc-secret per node, taken from
+#       that node's host_vars hostname, bmc_user, and bmc_password. hostname is not
+#       a magic variable and facts are not gathered, so it must be set explicitly
+#       in host_vars (or group_vars) for every master and worker.
+#     * exactly one master: a single <spoke_cluster>-bmc-secret holding the master's
+#       bmc_user and bmc_password, shared by the master and any workers, which are
+#       then assumed to use the same credentials. No per-host secrets are created.
+#     Either way, the ClusterInstance in Git must reference the names produced here.
+#   - Creates <spoke_cluster>-pull-secret as a verbatim copy of the hub pull secret.
+#
+# Bare-metal-only sites (no virtual masters):
+#   - The hypervisor clock sync is skipped when the inventory has no `hypervisor`
+#     host with ansible_host; it only matters for sushy-tools BMC emulation of
+#     virtual masters. Override with sync_hypervisor_clock if needed.
+#   - Pass arch=x86_64. The default arch=multi requires a mirrored release carrying
+#     both AMD64 and ARM64 manifests and additionally registers an ARM64 RHCOS ISO.
+#   - The ironic-agent image is mirrored to the tag <arch>, so ZTP manifests must
+#     reference ironic-agent:x86_64 rather than ironic-agent:multi.
+#   - BMC addresses, bootMACAddress, and Redfish details live in the ClusterInstance
+#     in Git; this playbook does not provision nodes itself.
 #
 # Release image resolution:
 #   - Reads status.desired.version from the hub ClusterVersion.
@@ -46,9 +65,10 @@
 #   - SSH access to bastion, hub kubeconfig, OpenShift GitOps operator installed
 #   - ACM/Assisted Installer and TALM configured on the hub for ZTP remediation
 #   - oc, jq, skopeo, and the kubernetes.core Ansible collection available
-#   - Inventory host `hypervisor` with SSH access, chrony installed, and sudo
-#     access to configure/restart chronyd on the hypervisor,
-#     and DNS/NTP (UDP 123) connectivity to clock.redhat.com
+#   - For sites with virtual masters: inventory host `hypervisor` with SSH access,
+#     chrony installed, sudo access to configure/restart chronyd on the hypervisor,
+#     and DNS/NTP (UDP 123) connectivity to clock.redhat.com.
+#     Not required for bare-metal-only sites.
 #   - Registry credentials in the hub pull secret; matching release and operand
 #     images pre-mirrored, with ZTP mirror configuration for the spoke
 #   - Upstream access on the bastion for release inspection and ironic-agent mirroring;
@@ -57,12 +77,18 @@
 #   - ztp_git_repo_url must end with .git
 #
 # Required variables (extra-vars or inventory):
-#   kubeconfig, spoke_cluster, ztp_git_repo_url, ztp_git_branch, gitlab_access_token
+#   kubeconfig, spoke_cluster, ztp_git_repo_url, ztp_git_branch,
 #   disconnected_registry_url (hostname, no scheme), disconnected_registry_port,
 #   pull_secret_string (base64-encoded pull-secret JSON for ironic-agent mirroring)
+#   gitlab_access_token, unless configure_argocd_git_credentials=false
 #
 # Optional variables:
 #   arch: multi (default); use x86_64 for AMD64-only clusters
+#   configure_argocd_git_credentials: true (default); creates the ArgoCD repository
+#     Secret for ztp_git_repo_url from gitlab_access_token. Set false for public
+#     repositories, or when the credentials already exist on the hub
+#   sync_hypervisor_clock: defaults to true only when the inventory defines a
+#     `hypervisor` host with ansible_host; set false to skip the check explicitly
 #   mirror_ocp_release_registry_path: defaults to ocp<hub-major-version> (e.g. ocp4 or ocp5)
 #   mirror_ocp_release_tag: optional explicit mirrored release tag (otherwise discovered)
 #   mirror_ocp_release_tls_verify: false (default for internal registry; true enables TLS verification)
@@ -98,6 +124,18 @@
     KUBECONFIG: "{{ kubeconfig }}"
   vars:
     arch: "multi"
+    # Virtual masters are driven through sushy-tools BMC emulation on the
+    # hypervisor, which needs an accurate clock. Bare-metal-only sites have no
+    # hypervisor host in the inventory, so skip the check there.
+    sync_hypervisor_clock: "{{ 'hypervisor' in hostvars and hostvars['hypervisor'].ansible_host is defined }}"
+    # Single-master sites share one BMC credential across the master and any
+    # workers; multi-master sites keep one secret per node.
+    single_master_cluster: "{{ groups['masters'] | default([]) | length == 1 }}"
+    # Creates the ArgoCD repository Secret holding the Git credentials for
+    # ztp_git_repo_url. Set false when the repository is public, or when the
+    # credentials are already provisioned on the hub by other means; then
+    # gitlab_access_token is not required.
+    configure_argocd_git_credentials: true
     mirror_ocp_release_tls_verify: false
     ztp_workdir_path: "/tmp/ztp-workdir"
     ztp_workdir_out_path: "{{ ztp_workdir_path }}/out"
@@ -124,6 +162,17 @@
             - kubeconfig: Path to kubeconfig file
             - spoke_cluster: Spoke cluster name (e.g., kni-qe-100)
             - ztp_git_repo_url: Git repository URL for ZTP site configs
+
+    - name: Validate git credentials are available when the ArgoCD repo secret is created
+      when: configure_argocd_git_credentials | bool
+      ansible.builtin.assert:
+        that:
+          - gitlab_access_token is defined
+          - gitlab_access_token | length > 0
+        fail_msg: |
+          gitlab_access_token must be defined when configure_argocd_git_credentials is true.
+          Pass the token, or set configure_argocd_git_credentials=false if the ZTP Git
+          repository is public or its ArgoCD credentials are already present on the hub.
 
     - name: Ensure git repo URL ends with .git
       ansible.builtin.assert:
@@ -233,6 +282,7 @@
     - name: Ensure hypervisor clock is synchronized before creating BMC secrets
       delegate_to: hypervisor
       become: true
+      when: sync_hypervisor_clock | bool
       ansible.builtin.import_tasks:
         file: tasks/update_chronyc.yaml
 
@@ -249,7 +299,9 @@
           stringData:
             username: "{{ hostvars[item].bmc_user }}"
             password: "{{ hostvars[item].bmc_password }}"
-      when: groups['workers'] is defined and groups['workers'] | length > 0
+      when:
+        - groups['workers'] is defined and groups['workers'] | length > 0
+        - not single_master_cluster | bool
       no_log: true
       loop: "{{ groups['workers'] }}"
 
@@ -260,7 +312,10 @@
           apiVersion: v1
           kind: Secret
           metadata:
-            name: "{{ hostvars[item].hostname | split('.') | first }}-bmc-secret"
+            name: >-
+              {{ (spoke_cluster ~ '-bmc-secret')
+                 if (single_master_cluster | bool)
+                 else ((hostvars[item].hostname | split('.') | first) ~ '-bmc-secret') }}
             namespace: "{{ spoke_cluster }}"
           type: Opaque
           stringData:
@@ -662,6 +717,7 @@
         mode: "0644"
 
     - name: Add gitlab access token to ArgoCD deployment
+      when: configure_argocd_git_credentials | bool
       kubernetes.core.k8s:
         state: present
         definition:

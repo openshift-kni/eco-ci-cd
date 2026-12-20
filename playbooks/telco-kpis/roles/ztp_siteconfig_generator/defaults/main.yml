@@ -2,7 +2,7 @@
 # Render concrete ZTP site configs from the shared template branch and publish
 # them as a new branch.
 
-ztp_supported_versions: ["4.22", "5.0", "5.1"]
+ztp_supported_versions: ["4.22", "5.0", "5.1", "5.2"]
 # A profile is "platform + tuning". Profiles are selected once per spoke and
 # map to exactly one group-du-sno-<profile> label.
 ztp_profiles: ["baseline", "powersave", "stdkernel", "vm-x86", "arm64"]

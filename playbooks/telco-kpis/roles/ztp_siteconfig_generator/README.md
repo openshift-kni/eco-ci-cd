@@ -9,7 +9,7 @@ branch.
 
 | Var | Description |
 |---|---|
-| `ocp_version` | `4.22`, `5.0` or `5.1` |
+| `ocp_version` | `4.22`, `5.0`, `5.1` or `5.2` |
 | `spoke_profiles` | list of `{spoke, profile}` (`profile` = baseline/powersave/stdkernel for x86 bare metal, vm-x86 for KVM VMs, arm64 for aarch64) |
 | `spoke_vaults` | `{spoke: {master0, masters, nodes}}` — already fetched from Vault by the Jenkins job |
 | `ssh_public_key` | node SSH public key; read once from `ansible/ansible_group_all` (a spoke's own `masters.ssh_public_key` wins if present) |

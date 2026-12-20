@@ -10,6 +10,9 @@
 - name: Verify
   ansible.builtin.import_playbook: verify.yml
 
+- name: OCP 4.22 regression (capability gate, pre-npN NIC names)
+  ansible.builtin.import_playbook: test-v422.yml
+
 - name: Dry run
   ansible.builtin.import_playbook: test-dry-run.yml
 

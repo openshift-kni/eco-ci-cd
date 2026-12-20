@@ -1,0 +1,7 @@
+apiVersion: performance.openshift.io/v2
+kind: PerformanceProfile
+metadata:
+  name: openshift-node-performance-profile
+spec:
+  realTimeKernel:
+    enabled: true

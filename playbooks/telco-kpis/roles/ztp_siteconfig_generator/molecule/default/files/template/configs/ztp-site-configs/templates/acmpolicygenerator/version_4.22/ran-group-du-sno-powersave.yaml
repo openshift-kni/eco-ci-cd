@@ -1,0 +1,11 @@
+apiVersion: policy.open-cluster-management.io/v1
+kind: PolicyGenerator
+metadata:
+  name: ran-group-du-sno-powersave
+policyDefaults:
+  placement:
+    labelSelector:
+      matchExpressions:
+        - key: group-du-sno-powersave
+          operator: Exists
+policies: []

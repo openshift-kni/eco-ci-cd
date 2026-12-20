@@ -3,10 +3,9 @@ manifest_dir: "{{ tmp_workdir }}/manifests"
 nrop_test_dir: "{{ tmp_workdir }}/tests"
 
 dry_run: true
-run_reboot_tests_only: false
 
 test_env: prod
-scope: "pod"
+test_phase: "pod"
 
 # Images
 numa_mustgather_image: "registry.stage.redhat.io/openshift4/numaresources-must-gather-rhel9"

@@ -1,0 +1,46 @@
+---
+- name: Read existing performance profiles
+  kubernetes.core.k8s_info:
+    api_version: performance.openshift.io/v2
+    kind: PerformanceProfile
+  register: nrop_test_profiles
+
+- name: Select the performance profiles to verify
+  ansible.builtin.set_fact:
+    nrop_test_selected_profiles: >-
+      {{ nrop_test_profiles.resources if nrop_test_profiles.resources | length <= 1
+         else nrop_test_profiles.resources | selectattr('metadata.name', 'match', '^.+-performance-nrop$') | list }}
+
+- name: Require a performance profile for testing
+  ansible.builtin.assert:
+    that:
+      - nrop_test_selected_profiles | length > 0
+    fail_msg: No performance profile is available for NROP testing.
+
+- name: Update profile scope and wait for rollout
+  block:
+    - name: Update the scope of existing performance profiles when needed
+      kubernetes.core.k8s:
+        state: present
+        merge_type: merge
+        definition:
+          apiVersion: performance.openshift.io/v2
+          kind: PerformanceProfile
+          metadata:
+            name: "{{ item.metadata.name }}"
+            annotations:
+              kubeletconfig.experimental: "{{ nrop_test_kubelet_settings | combine({'topologyManagerScope': topology_manager_scope}) | to_json }}"
+      vars:
+        nrop_test_kubelet_settings: >-
+          {{ (item.metadata.annotations | default({}))['kubeletconfig.experimental'] | default('{}', true) | from_json }}
+      loop: "{{ nrop_test_selected_profiles }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      when: nrop_test_kubelet_settings.topologyManagerScope != topology_manager_scope
+      register: nrop_test_scope_updates
+
+    - name: Wait for the scope change to roll out # noqa: no-handler
+      ansible.builtin.include_role:
+        name: nrop_config
+        tasks_from: wait_for_mcp.yml
+      when: nrop_test_scope_updates is changed

@@ -33,7 +33,7 @@ podman run --rm --name nrop-container-tests \
   -e E2E_NROP_MUSTGATHER_TAG=v{{ ocp_version_major }}.{{ ocp_version_minor }} \
   -v $(which oc):/usr/local/bin/oc:z \
 {{ nrop_test_image_tag }} \
-  --report-file /nrop/junit/{{ scope }}_junit.xml \
+  --report-file /nrop/junit/{{ test_phase }}_junit.xml \
   --verbose \
 {% if ginkgo_focus | default("") != "" %}
   --focus {{ ginkgo_focus | quote }} \
@@ -41,7 +41,7 @@ podman run --rm --name nrop-container-tests \
 {% if ginkgo_skip | default("") != "" %}
   --skip {{ ginkgo_skip | quote }} \
 {% endif %}
-{% if run_reboot_tests_only | default(false) | bool %}
+{% if test_phase == 'reboot' %}
   --label-filter {{ ('reboot_required && ' ~ skip_prefix ~ '!hypershift') | quote }} \
 {% else %}
   {% if ginkgo_label | default("") != "" %}

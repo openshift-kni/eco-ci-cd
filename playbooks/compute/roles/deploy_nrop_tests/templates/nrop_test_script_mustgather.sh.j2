@@ -35,7 +35,7 @@ podman run --rm --name nrop-container-tests \
   -e E2E_NROP_MUSTGATHER_TAG=v{{ ocp_version_major }}.{{ ocp_version_minor }} \
   -v $(which oc):/usr/local/bin/oc:z \
 {{ nrop_test_image_tag }} \
-  --report-file /nrop/junit/{{ scope }}_junit_mustgather.xml \
+  --report-file /nrop/junit/{{ test_phase }}_junit_mustgather.xml \
   --verbose \
 {% if ginkgo_skip | default("") != "" %}
   --skip {{ ginkgo_skip | quote }} \

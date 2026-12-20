@@ -60,10 +60,6 @@
     dest: "{{ tmp_workdir }}/skip_filter.json"
     mode: '0664'
 
-- name: Set scope for Non-reboot tests
-  ansible.builtin.set_fact:
-    topology_manager_scope: "{% if scope == 'reboot' %}pod{% else %}{{ scope }}{% endif %}"
-
 - name: Create tests directory
   ansible.builtin.file:
     state: directory
@@ -82,10 +78,10 @@
 - name: Save test scripts
   ansible.builtin.template:
     src: "{{ item.src }}"
-    dest: "{{ tmp_workdir }}/{{ scope }}_nrop_test_script{{ item.suffix }}.sh"
+    dest: "{{ tmp_workdir }}/{{ test_phase }}_nrop_test_script{{ item.suffix }}.sh"
     mode: '0776'
   loop:
     - { src: nrop_test_script.sh.j2, suffix: '' }
     - { src: nrop_test_script_schedrst.sh.j2, suffix: '_schedrst' }
     - { src: nrop_test_script_mustgather.sh.j2, suffix: '_mustgather' }
-  when: item.suffix == '' or not (run_reboot_tests_only | bool)
+  when: item.suffix == '' or test_phase != 'reboot'

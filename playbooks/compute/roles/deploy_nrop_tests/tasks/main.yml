@@ -32,18 +32,11 @@
 - name: Ensure MCP is ready
   ansible.builtin.include_tasks: wait_for_mcp.yml
 
-- name: Set Scope if Reboot
-  ansible.builtin.set_fact:
-    scope: "reboot"
-  when: run_reboot_tests_only | bool
-
-- name: Generate performance profile
-  ansible.builtin.include_role:
-    name: nrop_config
+- name: Verify performance profile
+  ansible.builtin.include_tasks: verify_profile.yaml
   vars:
-    deploy_performance_profile_only: true
-    topology_manager_scope: "{% if scope == 'reboot' %}pod{% else %}{{ scope }}{% endif %}"
-  when: scope != "reboot"
+    topology_manager_scope: "{{ test_phase }}"
+  when: test_phase != "reboot"
 
 - name: Gather sha images
   ansible.builtin.include_tasks: get_image_sha.yml

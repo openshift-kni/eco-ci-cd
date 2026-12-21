@@ -22,10 +22,17 @@ spec:
       du-profile: "v{{ ocp_version }}"
       sites: "{{ spoke }}"
   nodes:
-    - hostName: "{{ master0.hostname }}"
+    - hostName: "{{ master0.cluster_hostname | default(master0.hostname) }}"
       cpuArchitecture: "{{ masters.arch | default('x86_64') }}"
       bmcAddress: "{{ master0.bmc_address }}"
       bootMACAddress: "{{ master0.boot_mac_address }}"
+{% if master0.root_device_hint_serial is defined %}
+      rootDeviceHints:
+        serialNumber: "{{ master0.root_device_hint_serial }}"
+{% elif master0.root_device_hint_device_name is defined %}
+      rootDeviceHints:
+        deviceName: "{{ master0.root_device_hint_device_name }}"
+{% endif %}
 {% if (masters.arch | default('x86_64')) not in ['x86_64', 'amd64'] %}
       extraAnnotations:
         InfraEnv:

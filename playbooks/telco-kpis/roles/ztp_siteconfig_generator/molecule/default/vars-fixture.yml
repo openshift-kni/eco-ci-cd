@@ -48,6 +48,8 @@ mol_nodes:
 
 mol_master0_node_a:
   hostname: node-a.example.com
+  cluster_hostname: node-a.clusters.example.com
+  root_device_hint_device_name: /dev/disk/by-path/pci-0000:41:00.0-nvme-1
   ansible_host: 192.0.2.11
   bmc_address: redfish-virtualmedia+https://bmc-node-a.example.com/redfish/v1/Systems/System.Embedded.1
   boot_mac_address: "02:00:00:00:01:01"

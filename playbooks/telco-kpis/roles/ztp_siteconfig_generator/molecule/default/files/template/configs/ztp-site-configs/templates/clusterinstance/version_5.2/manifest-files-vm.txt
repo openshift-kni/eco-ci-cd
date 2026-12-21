@@ -1,0 +1,2 @@
+extra-manifest/vm-only.yaml
+extra-manifest/99-disable-image-sig-validation.yaml

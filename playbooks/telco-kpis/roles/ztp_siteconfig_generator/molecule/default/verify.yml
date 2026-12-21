@@ -44,6 +44,13 @@
       ansible.builtin.assert:
         that:
           - (item.stdout | from_yaml).spec.clusterName == item.item.spoke
+          # cluster_hostname wins over hostname when present
+          - (item.stdout | from_yaml).spec.nodes[0].hostName
+            == spoke_vaults[item.item.spoke].master0.cluster_hostname | default(spoke_vaults[item.item.spoke].master0.hostname)
+          # flat root device hint fallbacks render into rootDeviceHints
+          - (spoke_vaults[item.item.spoke].master0.root_device_hint_device_name is not defined)
+            or ((item.stdout | from_yaml).spec.nodes[0].rootDeviceHints.deviceName
+                == spoke_vaults[item.item.spoke].master0.root_device_hint_device_name)
           - (item.stdout | from_yaml).spec.clusterImageSetNameRef == ocp_version
           - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster.sites == item.item.spoke
           - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster['group-du-sno'] == ''

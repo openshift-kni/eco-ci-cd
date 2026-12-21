@@ -105,6 +105,10 @@
       # must never block the O-RAN tests or JUnit reporting.
       # Download and extraction run on the controller: the bastion needs no GitHub egress.
       vars:
+        # Controller HOME may be "/" in CI containers, where the default
+        # $HOME/.ansible/tmp is not writable; pin a /tmp-rooted remote tmp
+        # for the tasks delegated to localhost in this block.
+        ansible_remote_tmp: /tmp/.ansible/tmp
         must_gather_clean_arch_map:
           x86_64: amd64
           aarch64: arm64

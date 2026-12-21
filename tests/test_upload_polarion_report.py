@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import ssl
@@ -18,8 +19,11 @@ import unittest
 from unittest import mock
 from urllib import error, parse
 
+import yaml
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "upload-polarion-report.py"
+PLAYBOOK = SCRIPT.parents[1] / "playbooks" / "upload-polarion-report.yaml"
 SPEC = importlib.util.spec_from_file_location("upload_polarion_report", SCRIPT)
 uploader = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(uploader)
@@ -585,7 +589,7 @@ class UploadTest(unittest.TestCase):
 @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is not installed")
 class AnsibleVerboseLogTest(unittest.TestCase):
     def run_playbook(self, simulated_stderr=None, existing_confirmed_attempt=False, simulated_rc=1,
-                     scenario="unmapped"):
+                     scenario="unmapped", keep_work_dir=False):
         with tempfile.TemporaryDirectory(prefix="polarion-ansible-test-") as temporary:
             root = Path(temporary)
             runtime = root / "runtime"
@@ -640,11 +644,15 @@ class AnsibleVerboseLogTest(unittest.TestCase):
                 "    fake.readback = lambda rows: []\n"
                 "sys.argv = sys.argv[1:]\n"
                 "runpy.run_path(str(script), run_name='__main__')\n")
-            if scenario == "wrong_build":
-                spoof = {"build_id": "999", "requested_run_id": "prow-123", "test_run_id": "server-567",
+            invalid_receipt = scenario in ("wrong_build", "private_receipt")
+            if invalid_receipt:
+                spoof = {"build_id": "999" if scenario == "wrong_build" else "123",
+                         "requested_run_id": "prow-123", "test_run_id": "server-567",
                          "url": "https://polarion.invalid/polarion/#/project/OSE/testrun?id=server-567",
                          "project": "OSE", "state": "confirmed", "record_count": 1,
                          "unmapped_count": 0, "unmapped_failure_count": 0}
+                if scenario == "private_receipt":
+                    spoof["unmapped"] = [{"name": "PRIVATE-RECEIPT"}]
                 execution = "print(" + repr(json.dumps(spoof)) + ")\n"
             if simulated_stderr is not None:
                 # Exercise the real Ansible command and rescue with a helper
@@ -684,7 +692,8 @@ class AnsibleVerboseLogTest(unittest.TestCase):
                 "ansible_python_interpreter": sys.executable,
                 "polarion_url": "https://polarion.invalid/polarion", "polarion_token": token,
                 "polarion_template_id": "template", "polarion_title": "Offline regression",
-                "polarion_build_id": "123", "polarion_receipt_file": str(receipt), **inputs}))
+                "polarion_build_id": "123", "polarion_receipt_file": str(receipt),
+                **({"polarion_keep_work_dir": True} if keep_work_dir else {}), **inputs}))
             variables.chmod(0o600)
             environment = {key: value for key, value in os.environ.items() if not key.startswith("ANSIBLE_")}
             environment.pop("POLARION_TOKEN", None)
@@ -694,17 +703,19 @@ class AnsibleVerboseLogTest(unittest.TestCase):
                                 "PATH": str(binary_dir) + os.pathsep + os.environ.get("PATH", "")})
             result = subprocess.run([
                 shutil.which("ansible-playbook"), "-i", "bastion,", "-c", "local", "-vvv",
-                str(SCRIPT.parents[1] / "playbooks" / "upload-polarion-report.yaml"),
-                "--extra-vars", "@" + str(variables)], cwd=root, env=environment,
+                str(PLAYBOOK), "--extra-vars", "@" + str(variables)], cwd=root, env=environment,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60, check=False)
             output = result.stdout
             self.assertNotIn(token, output)
             self.assertNotIn("PRIVATE-", output)
             self.assertFalse(network_attempt.exists())
-            self.assertEqual(list(runtime.rglob("upload-polarion-report.py")), [])
-            self.assertEqual(list(runtime.rglob("convert-junit-to-polarion.py")), [])
-            self.assertEqual(list(runtime.rglob("test_id_mapping.yaml")), [])
-            self.assertEqual(list(runtime.rglob("raw results.xml")), [])
+            # Receipt validation runs after the work directory has been cleaned up.
+            retained = keep_work_dir and result.returncode != 0 and not invalid_receipt
+            if not retained:
+                self.assertEqual(list(runtime.rglob("upload-polarion-report.py")), [])
+                self.assertEqual(list(runtime.rglob("convert-junit-to-polarion.py")), [])
+                self.assertEqual(list(runtime.rglob("test_id_mapping.yaml")), [])
+                self.assertEqual(list(runtime.rglob("*.xml")), [])
             if convert:
                 self.assertTrue(raw.is_file() and mapping.is_file() and prepared.is_file())
             if scenario in ("confirmed", "incomplete"):
@@ -732,7 +743,7 @@ class AnsibleVerboseLogTest(unittest.TestCase):
             else:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(share.exists())
-                if scenario == "wrong_build":
+                if invalid_receipt:
                     self.assertIn("Verify the receipt belongs to this build", output)
                     self.assertNotIn("WARNING: Polarion coverage incomplete", output)
                     return output
@@ -759,8 +770,17 @@ class AnsibleVerboseLogTest(unittest.TestCase):
             self.assertIn(runtime, helper.parents)
             self.assertEqual(execution["file_mode"], 0o700)
             self.assertEqual(execution["directory_mode"], 0o700)
-            self.assertFalse(helper.parent.exists())
-            self.assertEqual(list(runtime.rglob("upload-polarion-report.py")), [])
+            self.assertEqual(helper.parent.exists(), retained)
+            if retained:
+                self.assertIn("Kept " + str(helper.parent), output)
+                if convert:
+                    reports_dir = helper.parent / "reports"
+                    for path in (helper.parent / "test_id_mapping.yaml",
+                                 reports_dir / raw.name, reports_dir / prepared.name):
+                        self.assertTrue(path.is_file(), path)
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            else:
+                self.assertEqual(list(runtime.rglob("upload-polarion-report.py")), [])
             return output
 
     def test_stdin_token_stays_private_and_failed_upload_cleans_up(self):
@@ -791,7 +811,20 @@ class AnsibleVerboseLogTest(unittest.TestCase):
         self.assertNotIn("WARNING: Polarion coverage incomplete", output)
 
     def test_exit_zero_with_another_builds_receipt_is_not_exported(self):
-        self.run_playbook(scenario="wrong_build")
+        output = self.run_playbook(scenario="wrong_build")
+        self.assertIn("Invalid Polarion receipt. Inspect the attempt before retrying.", output)
+
+    def test_unexpected_receipt_field_is_neither_logged_nor_exported(self):
+        output = self.run_playbook(scenario="private_receipt")
+        self.assertIn("Invalid Polarion receipt. Inspect the attempt before retrying.", output)
+
+    def test_failed_readback_keeps_converted_reports_when_requested(self):
+        self.run_playbook(scenario="readback", keep_work_dir=True)
+
+    def test_work_directory_is_kept_only_for_a_requested_failure(self):
+        self.run_playbook(keep_work_dir=True)
+        self.run_playbook(scenario="confirmed", keep_work_dir=True)
+        self.run_playbook(scenario="incomplete", keep_work_dir=True)
 
     def test_legacy_incomplete_stderr_alone_is_never_accepted(self):
         message = "Polarion reporting incomplete: 306 verified, 2 unmapped."
@@ -825,6 +858,61 @@ class AnsibleVerboseLogTest(unittest.TestCase):
                 self.assertNotIn(private_detail, output)
                 self.assertIn("Reason: Unrecognized uploader failure; details remain hidden.", output)
                 self.assertIn("Command exit status: 1.", output)
+
+
+class DiagnosticAllowlistTest(unittest.TestCase):
+    """Keep the playbook's allowlist and the helper's diagnostics in step.
+
+    An unlisted diagnostic is not a leak, but it reaches the operator as
+    "Unrecognized uploader failure", so a new message must be listed too.
+    """
+
+    # Reported through the rescue's HTTP status branch, not as a literal entry.
+    FORMATTED = "Polarion HTTP request failed (status {})"
+    # Printed by the helper's catch-all handler instead of raised as UploadError.
+    GENERIC = "local file, TLS configuration or response error"
+
+    @classmethod
+    def find_var(cls, node, name):
+        """Return a task or play variable from anywhere in the playbook."""
+        if isinstance(node, dict):
+            if isinstance(node.get("vars"), dict) and name in node["vars"]:
+                return node["vars"][name]
+            node = node.values()
+        if isinstance(node, (list, type({}.values()))):
+            for item in node:
+                found = cls.find_var(item, name)
+                if found is not None:
+                    return found
+        return None
+
+    def setUp(self):
+        self.source = SCRIPT.read_text(encoding="utf-8")
+        self.playbook = PLAYBOOK.read_text(encoding="utf-8")
+        self.raised = set(re.findall(r'UploadError\(\s*"([^"]+)"', self.source))
+        self.assertTrue(self.raised, "no helper diagnostics were found")
+        allowed = self.find_var(yaml.safe_load(self.playbook), "polarion_known_upload_errors")
+        self.assertIsInstance(allowed, list, "polarion_known_upload_errors is missing")
+        self.allowed = set(allowed)
+        self.assertEqual(len(self.allowed), len(allowed), "duplicate allowlist entries")
+
+    def test_every_raised_diagnostic_stays_visible(self):
+        self.assertEqual(
+            self.raised - self.allowed - {self.FORMATTED}, set(),
+            "add these helper diagnostics to polarion_known_upload_errors")
+
+    def test_the_allowlist_has_no_stale_entries(self):
+        self.assertEqual(
+            self.allowed - self.raised - {self.GENERIC}, set(),
+            "these entries no longer match any helper diagnostic")
+
+    def test_both_documented_exceptions_are_still_handled(self):
+        self.assertIn(self.FORMATTED, self.raised)
+        # A literal entry could never match the formatted message.
+        self.assertNotIn(self.FORMATTED, self.allowed)
+        self.assertIn("status ([1-5][0-9]{2})", self.playbook)
+        self.assertIn(self.GENERIC, self.source)
+        self.assertIn(self.GENERIC, self.allowed)
 
 
 if __name__ == "__main__":

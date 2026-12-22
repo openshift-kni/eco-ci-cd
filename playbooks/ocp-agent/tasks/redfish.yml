@@ -1,0 +1,126 @@
+- name: Read installed CNV Subscription for Redfish component image resolution
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: Subscription
+    name: "{{ cnv_subscription_name }}"
+    namespace: "{{ cnv_namespace }}"
+  register: redfish_cnv_subscription
+  tags: [redfish]
+
+- name: Read installed CNV CSV for Redfish component image
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    name: "{{ redfish_cnv_subscription.resources[0].status.installedCSV | default('') }}"
+    namespace: "{{ cnv_namespace }}"
+  register: redfish_source_csv
+  when: redfish_cnv_subscription.resources | length > 0
+  tags: [redfish]
+
+- name: Find Redfish component image in CNV CSV related images
+  ansible.builtin.set_fact:
+    redfish_image_candidates: >-
+      {{ (redfish_source_csv.resources[0].spec.relatedImages | default([])
+          | selectattr('name', 'defined')
+          | selectattr('name', 'search', 'kubevirt-redfish')
+          | map(attribute='image') | list) if redfish_source_csv.resources | default([]) | length > 0 else [] }}
+  tags: [redfish]
+
+- name: Select or require the Redfish image pullspec
+  ansible.builtin.set_fact:
+    kubevirt_redfish_image: "{{ kubevirt_redfish_image | default(redfish_image_candidates | first | default(''), true) }}"
+  tags: [redfish]
+
+- name: Require digest-pinned Redfish component image
+  ansible.builtin.assert:
+    that:
+      - kubevirt_redfish_image | length > 0
+      - "'@sha256:' in kubevirt_redfish_image"
+    fail_msg: >-
+      The installed CNV CSV did not expose kubevirt-redfish in
+      spec.relatedImages. Set kubevirt_redfish_image to the immutable digest
+      resolved from the matching CNV bundle metadata. OCP {{ hosting_ocp_minor }}
+      maps to CNV {{ cnv_version }}.
+  tags: [redfish]
+
+- name: Require Redfish credentials
+  ansible.builtin.assert:
+    that:
+      - redfish_password | length > 0
+    fail_msg: Set KUBEVIRT_REDFISH_PASSWORD or pass redfish_password securely.
+  no_log: true
+  tags: [redfish]
+
+- name: Apply kubevirt-redfish resources
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition: "{{ lookup('template', 'templates/kubevirt-redfish/' ~ item ~ '.yaml.j2') | from_yaml }}"
+  loop:
+    - namespace
+    - serviceaccount
+    - clusterrole
+    - clusterrolebinding
+  when: redfish_rbac.enabled | bool or item == 'namespace'
+  tags: [redfish]
+
+- name: Apply kubevirt-redfish credentials Secret
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition: "{{ lookup('template', 'templates/kubevirt-redfish/secret.yaml.j2') | from_yaml }}"
+  no_log: true
+  tags: [redfish]
+
+- name: Apply kubevirt-redfish Deployment and Service
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition: "{{ lookup('template', 'templates/kubevirt-redfish/' ~ item ~ '.yaml.j2') | from_yaml }}"
+  loop: [deployment, service]
+  tags: [redfish]
+
+- name: Apply kubevirt-redfish Route
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition: "{{ lookup('template', 'templates/kubevirt-redfish/route.yaml.j2') | from_yaml }}"
+  when: redfish_route.enabled | bool
+  tags: [redfish]
+
+- name: Wait for kubevirt-redfish Deployment to be ready
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: apps/v1
+    kind: Deployment
+    name: kubevirt-redfish
+    namespace: "{{ redfish_namespace }}"
+  register: redfish_deployment_status
+  until: >-
+    redfish_deployment_status.resources | length > 0 and
+    redfish_deployment_status.resources[0].status.readyReplicas | default(0) | int
+      == redfish_deployment.replicas | int
+  retries: 60
+  delay: 10
+  tags: [redfish, verify]
+
+- name: Report selected CNV and Redfish artifacts
+  ansible.builtin.debug:
+    msg:
+      - "Hosting OCP: {{ hosting_ocp_version }}"
+      - "CNV requested mode/minor: {{ cnv_catalog_mode }}/{{ cnv_version }}"
+      - "CNV active source/channel: {{ cnv_active_source }}/{{ cnv_active_channel }}"
+      - "CNV CSV: {{ redfish_cnv_subscription.resources[0].status.installedCSV }}"
+      - "Redfish image: {{ kubevirt_redfish_image }}"
+      - "VM StorageClass: {{ vm_storage_class }}"
+      - "ISO StorageClass: {{ nfs_storage_class }}"
+  tags: [verify]

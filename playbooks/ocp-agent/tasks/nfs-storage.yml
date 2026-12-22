@@ -1,0 +1,173 @@
+- name: Read existing Redfish StorageClass
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: storage.k8s.io/v1
+    kind: StorageClass
+    name: "{{ nfs_storage_class }}"
+  register: existing_redfish_storage_class
+  tags: [nfs, verify]
+
+- name: Validate existing Redfish StorageClass provisioner
+  ansible.builtin.assert:
+    that:
+      - existing_redfish_storage_class.resources[0].provisioner == nfs_provisioner_name
+    fail_msg: >-
+      StorageClass {{ nfs_storage_class }} uses provisioner
+      {{ existing_redfish_storage_class.resources[0].provisioner }}, expected
+      {{ nfs_provisioner_name }}. Review the existing storage configuration.
+  when: existing_redfish_storage_class.resources | length > 0
+  tags: [nfs]
+
+- name: Require NFS endpoint when StorageClass is absent
+  ansible.builtin.assert:
+    that:
+      - nfs_server_address | length > 0
+      - nfs_server_export_path | length > 0
+    fail_msg: >-
+      StorageClass {{ nfs_storage_class }} is absent. Set the confirmed
+      nfs_server_address and nfs_server_export_path before provisioning it.
+  when: existing_redfish_storage_class.resources | length == 0
+  tags: [nfs]
+
+- name: Create NFS provisioner namespace
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ nfs_provisioner_namespace }}"
+  when: existing_redfish_storage_class.resources | length == 0
+  tags: [nfs]
+
+- name: Create NFS provisioner ServiceAccount
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: nfs-client-provisioner
+        namespace: "{{ nfs_provisioner_namespace }}"
+  when: existing_redfish_storage_class.resources | length == 0
+  tags: [nfs]
+
+- name: Create NFS provisioner RBAC
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition: "{{ item }}"
+  loop:
+    - apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: nfs-client-provisioner
+      rules:
+        - apiGroups: [""]
+          resources: ["persistentvolumes"]
+          verbs: ["get", "list", "watch", "create", "delete"]
+        - apiGroups: [""]
+          resources: ["persistentvolumeclaims"]
+          verbs: ["get", "list", "watch", "update"]
+        - apiGroups: ["storage.k8s.io"]
+          resources: ["storageclasses"]
+          verbs: ["get", "list", "watch"]
+        - apiGroups: [""]
+          resources: ["events"]
+          verbs: ["create", "update", "patch"]
+    - apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: nfs-client-provisioner
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: nfs-client-provisioner
+      subjects:
+        - kind: ServiceAccount
+          name: nfs-client-provisioner
+          namespace: "{{ nfs_provisioner_namespace }}"
+  when: existing_redfish_storage_class.resources | length == 0
+  tags: [nfs]
+
+- name: Deploy NFS client provisioner
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: nfs-client-provisioner
+        namespace: "{{ nfs_provisioner_namespace }}"
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: nfs-client-provisioner
+        template:
+          metadata:
+            labels:
+              app: nfs-client-provisioner
+          spec:
+            serviceAccountName: nfs-client-provisioner
+            containers:
+              - name: nfs-client-provisioner
+                image: "{{ nfs_provisioner_image }}"
+                env:
+                  - name: PROVISIONER_NAME
+                    value: "{{ nfs_provisioner_name }}"
+                  - name: NFS_SERVER
+                    value: "{{ nfs_server_address }}"
+                  - name: NFS_PATH
+                    value: "{{ nfs_server_export_path }}"
+                volumeMounts:
+                  - name: nfs-client-root
+                    mountPath: /persistentvolumes
+            volumes:
+              - name: nfs-client-root
+                nfs:
+                  server: "{{ nfs_server_address }}"
+                  path: "{{ nfs_server_export_path }}"
+  when: existing_redfish_storage_class.resources | length == 0
+  tags: [nfs]
+
+- name: Create Redfish NFS StorageClass
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: "{{ nfs_storage_class }}"
+      provisioner: "{{ nfs_provisioner_name }}"
+      reclaimPolicy: Delete
+      volumeBindingMode: Immediate
+      allowVolumeExpansion: false
+  when: existing_redfish_storage_class.resources | length == 0
+  tags: [nfs]
+
+- name: Wait for NFS provisioner Deployment to be ready
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: apps/v1
+    kind: Deployment
+    name: nfs-client-provisioner
+    namespace: "{{ nfs_provisioner_namespace }}"
+  register: nfs_provisioner_status
+  until: >-
+    nfs_provisioner_status.resources | length > 0 and
+    nfs_provisioner_status.resources[0].status.readyReplicas | default(0) | int > 0
+  retries: 60
+  delay: 10
+  tags: [nfs, verify]

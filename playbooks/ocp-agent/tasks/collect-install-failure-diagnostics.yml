@@ -1,0 +1,39 @@
+---
+- name: Capture target VM, storage, pod, and event state after installer failure
+  ansible.builtin.shell:
+    cmd: |
+      set +e
+      echo '=== Target VM and storage resources ==='
+      {{ ocp_agent_remote_bin_dir }}/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get vm,vmi,dv,pvc,pod -o wide
+      echo '=== Recent target namespace events ==='
+      {{ ocp_agent_remote_bin_dir }}/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get events --sort-by=.lastTimestamp
+  register: diagnostic_cluster_state
+  changed_when: false
+  failed_when: false
+
+- name: Capture kubevirt-redfish logs after installer failure
+  ansible.builtin.command:
+    argv:
+      - "{{ ocp_agent_remote_bin_dir }}/oc"
+      - "--kubeconfig={{ kubeconfig }}"
+      - "-n"
+      - "{{ redfish_namespace }}"
+      - logs
+      - deployment/kubevirt-redfish
+      - --all-containers
+      - --tail=200
+  register: diagnostic_redfish_logs
+  changed_when: false
+  failed_when: false
+
+- name: Display installer failure diagnostics
+  ansible.builtin.debug:
+    msg: |
+      Installer stdout:
+      {{ diagnostic_result.stdout | default('') }}
+      Installer stderr:
+      {{ diagnostic_result.stderr | default('') }}
+      Hosting cluster state:
+      {{ diagnostic_cluster_state.stdout | default('Could not collect hosting-cluster state') }}
+      kubevirt-redfish logs:
+      {{ diagnostic_redfish_logs.stdout | default('Could not collect kubevirt-redfish logs') }}

@@ -2348,54 +2348,11 @@
         - install
         - wait
 
-    - name: Capture target VM, storage, pod, and event state after bootstrap failure
-      ansible.builtin.shell:
-        cmd: |
-          set +e
-          echo '=== Target VM and storage resources ==='
-          {{ playbook_dir }}/dist/bin/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get vm,vmi,dv,pvc,pod -o wide
-          echo '=== Recent target namespace events ==='
-          {{ playbook_dir }}/dist/bin/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get events --sort-by=.lastTimestamp
-      register: bootstrap_cluster_diagnostics
-      changed_when: false
-      failed_when: false
-      when: bootstrap_result.rc != 0
-      tags:
-        - never
-        - install
-        - wait
-
-    - name: Capture kubevirt-redfish logs after bootstrap failure
-      ansible.builtin.command:
-        argv:
-          - "{{ playbook_dir }}/dist/bin/oc"
-          - "--kubeconfig={{ kubeconfig }}"
-          - "-n"
-          - "{{ redfish_namespace }}"
-          - logs
-          - deployment/kubevirt-redfish
-          - --all-containers
-          - --tail=200
-      register: bootstrap_redfish_diagnostics
-      changed_when: false
-      failed_when: false
-      when: bootstrap_result.rc != 0
-      tags:
-        - never
-        - install
-        - wait
-
-    - name: Display bootstrap failure diagnostics
-      ansible.builtin.debug:
-        msg: |
-          Installer stdout:
-          {{ bootstrap_result.stdout | default('') }}
-          Installer stderr:
-          {{ bootstrap_result.stderr | default('') }}
-          Hosting cluster state:
-          {{ bootstrap_cluster_diagnostics.stdout | default('Could not collect hosting-cluster state') }}
-          kubevirt-redfish logs:
-          {{ bootstrap_redfish_diagnostics.stdout | default('Could not collect kubevirt-redfish logs') }}
+    - name: Collect bootstrap failure diagnostics
+      ansible.builtin.include_tasks: tasks/collect-install-failure-diagnostics.yml
+      vars:
+        diagnostic_phase: Bootstrap
+        diagnostic_result: "{{ bootstrap_result }}"
       when: bootstrap_result.rc != 0
       tags:
         - never
@@ -2438,54 +2395,11 @@
         - install
         - wait
 
-    - name: Capture target VM, storage, pod, and event state after install failure
-      ansible.builtin.shell:
-        cmd: |
-          set +e
-          echo '=== Target VM and storage resources ==='
-          {{ playbook_dir }}/dist/bin/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get vm,vmi,dv,pvc,pod -o wide
-          echo '=== Recent target namespace events ==='
-          {{ playbook_dir }}/dist/bin/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get events --sort-by=.lastTimestamp
-      register: install_cluster_diagnostics
-      changed_when: false
-      failed_when: false
-      when: install_result.rc != 0
-      tags:
-        - never
-        - install
-        - wait
-
-    - name: Capture kubevirt-redfish logs after install failure
-      ansible.builtin.command:
-        argv:
-          - "{{ playbook_dir }}/dist/bin/oc"
-          - "--kubeconfig={{ kubeconfig }}"
-          - "-n"
-          - "{{ redfish_namespace }}"
-          - logs
-          - deployment/kubevirt-redfish
-          - --all-containers
-          - --tail=200
-      register: install_redfish_diagnostics
-      changed_when: false
-      failed_when: false
-      when: install_result.rc != 0
-      tags:
-        - never
-        - install
-        - wait
-
-    - name: Display installation failure diagnostics
-      ansible.builtin.debug:
-        msg: |
-          Installer stdout:
-          {{ install_result.stdout | default('') }}
-          Installer stderr:
-          {{ install_result.stderr | default('') }}
-          Hosting cluster state:
-          {{ install_cluster_diagnostics.stdout | default('Could not collect hosting-cluster state') }}
-          kubevirt-redfish logs:
-          {{ install_redfish_diagnostics.stdout | default('Could not collect kubevirt-redfish logs') }}
+    - name: Collect install failure diagnostics
+      ansible.builtin.include_tasks: tasks/collect-install-failure-diagnostics.yml
+      vars:
+        diagnostic_phase: Installation
+        diagnostic_result: "{{ install_result }}"
       when: install_result.rc != 0
       tags:
         - never

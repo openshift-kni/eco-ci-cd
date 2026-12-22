@@ -1,0 +1,62 @@
+---
+apiVersion: v1alpha1
+kind: AgentConfig
+metadata:
+  name: {{ ocp_cluster_name }}
+
+# Rendezvous IP - the first master node IP
+rendezvousIP: {{ rendezvous_ip }}
+
+# Host configuration for each node
+hosts:
+{% for master in ocp_master_hosts %}
+  - hostname: {{ master.name }}
+    role: {{ master.role }}
+    interfaces:
+      - name: enp1s0
+        macAddress: {{ master.mac_address }}
+{% if ocp_bmc.enabled | default(false) %}
+    # BMC configuration for BareMetalHost creation
+    rootDeviceHints:
+      deviceName: /dev/vda
+    bmc:
+      # Format: redfish-virtualmedia://<host>/redfish/v1/Systems/<system-namespace>.<system-id>
+      # The URL includes https in the hostname path, not as a protocol prefix
+      address: "redfish-virtualmedia://{{ ocp_bmc.url | regex_replace('^https?://', '') }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ master.name }}"
+      username: {{ ocp_bmc.username }}
+      password: {{ ocp_bmc.password }}
+      disableCertificateVerification: {{ ocp_bmc.insecure | default(true) }}
+{% endif %}
+    networkConfig:
+      interfaces:
+        - name: enp1s0
+          type: ethernet
+          state: up
+          ipv4:
+            enabled: true
+            dhcp: false
+            address:
+              - ip: {{ master.ip_address }}
+                prefix-length: {{ ocp_machine_network_cidr.split('/')[-1] }}
+          ipv6:
+            enabled: false
+      routes:
+        config:
+          - destination: 0.0.0.0/0
+            next-hop-address: {{ ocp_machine_network_gateway }}
+            next-hop-interface: enp1s0
+      dns-resolver:
+        config:
+          server:
+{% for dns_server in ocp_dns_servers %}
+            - {{ dns_server }}
+{% endfor %}
+          search:
+            - {{ ocp_cluster_name }}.{{ ocp_base_domain }}
+            - {{ ocp_base_domain }}
+{% endfor %}
+
+# Additional NTP servers (optional)
+# additionalNTPSources:
+#   - ntp.example.com
+

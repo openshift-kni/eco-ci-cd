@@ -1,0 +1,2514 @@
+---
+# Ansible Playbook to prepare OpenShift Agent-Based Installation
+#
+# This playbook:
+# 1. Creates 3 master VMs with Redfish-controllable labels
+# 2. Detects the rendezvous node IP address
+# 3. Validates IT-managed DNS records without changing them
+# 4. Updates kubevirt-redfish to manage the new VMs
+# 5. Generates install-config.yaml and agent-config.yaml
+#
+# Usage:
+#   ansible-playbook deploy_openshift_agent_cluster.yml
+#
+# Prerequisites:
+#   - Hosting prerequisites reconciled with deploy-hosting-prerequisites.yml
+#   - OCP_PULL_SECRET_PATH points to the target cluster pull secret
+#   - HOST_KUBECONFIG and SSH_PRIVATE_KEY_FILE are available to the runner
+#   - bastion has nmstatectl and Python Kubernetes client dependencies
+
+- name: Prepare OpenShift Agent-Based Installation
+  hosts: bastion
+  gather_facts: true
+  become: false
+  vars:
+    kubeconfig: "{{ hosting_kubeconfig_remote_path }}"
+    # Redfish API configuration for VM power control
+    redfish_base_url: "{{ ocp_bmc.url }}"
+    redfish_user: "{{ ocp_bmc.username }}"
+    redfish_password: "{{ ocp_bmc.password }}"
+    redfish_verify_ssl: "{{ not (ocp_bmc.insecure | default(true)) }}"
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  pre_tasks:
+    - name: Stage hosting cluster credentials on bastion
+      ansible.builtin.import_tasks: tasks/stage-runner-assets.yml
+      vars:
+        stage_pull_secret: true
+      tags: [always]
+
+  tasks:
+    # =========================================================================
+    # PREREQUISITES CHECK
+    # =========================================================================
+    - name: Verify kubeconfig file exists
+      ansible.builtin.stat:
+        path: "{{ kubeconfig }}"
+      register: kubeconfig_stat
+      failed_when: not kubeconfig_stat.stat.exists
+      tags:
+        - always
+
+    - name: Resolve each IT-managed DNS record from bastion
+      ansible.builtin.command:
+        argv:
+          - getent
+          - ahostsv4
+          - "{{ item.name }}"
+      loop: "{{ ocp_dns_expected_records }}"
+      register: target_dns_resolution_results
+      changed_when: false
+      failed_when: false
+      loop_control:
+        label: "{{ item.name }} -> {{ item.address }}"
+      tags:
+        - dns
+        - install
+
+    - name: Require IT DNS records to resolve to the reserved IPs
+      ansible.builtin.assert:
+        that:
+          - item.rc == 0
+          - item.item.address in item.stdout
+        fail_msg: >-
+          DNS record {{ item.item.name }} did not resolve to the reserved
+          address {{ item.item.address }}. getent output:
+          {{ item.stdout | default(item.stderr | default('no result')) }}
+      loop: "{{ target_dns_resolution_results.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      tags:
+        - dns
+        - install
+
+    - name: Report validated IT-managed DNS records
+      ansible.builtin.debug:
+        msg: "Validated {{ ocp_dns_expected_records | length }} IT-managed DNS records."
+      tags:
+        - dns
+        - install
+
+    - name: Detect OpenShift cluster version
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: config.openshift.io/v1
+        kind: ClusterVersion
+        name: version
+      register: cluster_version_info
+      tags:
+        - always
+
+    - name: Set openshift_version from cluster
+      ansible.builtin.set_fact:
+        openshift_version: "{{ cluster_version_info.resources[0].status.desired.version | regex_replace('^(\\d+\\.\\d+).*', '\\1') }}"
+      when: cluster_version_info.resources | length > 0
+      tags:
+        - always
+
+    - name: Display detected OpenShift versions
+      ansible.builtin.debug:
+        msg: >-
+          Hypervisor cluster version: {{ openshift_version }},
+          Agent cluster version: {{ openshift_version_agent }}
+          (ocp_version: {{ ocp_version }})
+      tags:
+        - always
+
+    - name: Check if pull secret exists
+      ansible.builtin.stat:
+        path: "{{ ocp_pull_secret_remote_path }}"
+      register: pull_secret_stat
+      tags:
+        - always
+
+    - name: Require the target pull secret before creating resources or config
+      ansible.builtin.assert:
+        that:
+          - pull_secret_stat.stat.exists
+          - ocp_pull_secret_remote_path | length > 0
+        fail_msg: >-
+          Pull secret was not staged at {{ ocp_pull_secret_remote_path }}. Verify
+          OCP_PULL_SECRET_PATH on the runner, then download it from
+          https://console.redhat.com/openshift/install/pull-secret and set
+          OCP_PULL_SECRET_PATH or -e ocp_pull_secret_path=/path/to/pull-secret.json.
+      tags:
+        - config
+        - install
+
+    # =========================================================================
+    # CHECK FOR STALE INSTALLATION
+    # =========================================================================
+    - name: Check for existing installation state
+      ansible.builtin.stat:
+        path: "{{ ocp_install_dir }}/.openshift_install_state.json"
+      register: install_state_file
+      tags:
+        - config
+        - install
+        - always
+
+    - name: Check installation directory contents
+      ansible.builtin.find:
+        paths: "{{ ocp_install_dir }}"
+        patterns: "*.iso,*.yaml,*.json"
+        file_type: file
+      register: install_dir_contents
+      when: install_state_file.stat.exists | default(false)
+      tags:
+        - config
+        - install
+        - always
+
+    - name: Fail if stale installation exists
+      ansible.builtin.fail:
+        msg: |
+          ============================================================
+          STALE INSTALLATION DETECTED
+          ============================================================
+
+          A previous installation state was found in:
+            {{ ocp_install_dir }}
+
+          The openshift-install tool cannot reuse state from a previous
+          installation attempt. You must clean up before proceeding.
+
+          TO CLEAN UP AND START FRESH, run:
+
+            ansible-playbook deploy_openshift_agent_cluster.yml \
+              -e "kubeconfig_path={{ kubeconfig }}" \
+              --tags cleanup
+
+          This will:
+            - Delete the VMs in namespace {{ ocp_vm_namespace }}
+            - Remove the installation directory {{ ocp_install_dir }}
+            - Clean up associated PVCs
+
+          After cleanup, run the full installation again:
+
+            ansible-playbook deploy_openshift_agent_cluster.yml \
+              -e "kubeconfig_path={{ kubeconfig }}" \
+              --tags namespace,vm,dns,redfish,config,install
+
+          ============================================================
+      when:
+        - install_state_file.stat.exists | default(false)
+        - "'cleanup' not in ansible_run_tags"
+        # Allow continuing an existing installation with boot/install/upload_iso
+        # tags (the ISO generation, uploads and boot tasks are idempotent).
+        # Only full runs that would re-generate the cluster config fail here.
+        - "'namespace' in ansible_run_tags or 'vm' in ansible_run_tags or 'config' in ansible_run_tags"
+      tags:
+        - config
+        - install
+
+    # =========================================================================
+    # CREATE NAMESPACE FOR OPENSHIFT VMs
+    # =========================================================================
+    - name: Create namespace for OpenShift VMs
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ ocp_vm_namespace }}"
+            labels:
+              app: openshift-install
+              cluster: "{{ ocp_cluster_name }}"
+      tags:
+        - namespace
+        - vm
+        - install
+
+    # =========================================================================
+    # VERIFY LOCALNET NETWORK FOR PHYSICAL CONNECTIVITY
+    # =========================================================================
+    # The localnet NAD is created by deploy_openshift_virtualization.yml
+    # Run: ansible-playbook deploy_openshift_virtualization.yml --tags localnet,bridge-mapping
+    - name: Check if localnet NAD exists for physical network
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: k8s.cni.cncf.io/v1
+        kind: NetworkAttachmentDefinition
+        name: "{{ ocp_physical_network.name }}"
+        namespace: "{{ ocp_physical_network.namespace | default('default') }}"
+      register: localnet_nad
+      until: localnet_nad.resources | default([]) | length > 0
+      retries: 30
+      delay: 5
+      tags:
+        - namespace
+        - vm
+        - install
+
+    - name: Fail if localnet NAD is not configured
+      ansible.builtin.fail:
+        msg: |
+          Physical network '{{ ocp_physical_network.name }}' is not configured!
+
+          To enable physical network connectivity, first run:
+            ansible-playbook deploy_openshift_virtualization.yml --tags localnet,bridge-mapping
+
+          This will create the OVN localnet UserDefinedNetwork and configure
+          the bridge mapping on all nodes.
+      when:
+        - localnet_nad.resources | default([]) | length == 0
+      tags:
+        - namespace
+        - vm
+        - install
+
+    # =========================================================================
+    # GET OR GENERATE MAC ADDRESSES FOR VMs
+    # =========================================================================
+    - name: Check for existing master VMs
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: kubevirt.io/v1
+        kind: VirtualMachine
+        namespace: "{{ ocp_vm_namespace }}"
+        label_selectors:
+          - "app=openshift-master"
+          - "cluster={{ ocp_cluster_name }}"
+      register: existing_vms
+      tags:
+        - vm
+        - dns
+        - config
+        - install
+
+    - name: Validate configured master MAC addresses
+      ansible.builtin.assert:
+        that:
+          - ocp_master_fixed_macs | length == ocp_masters | length
+          - ocp_master_fixed_macs | unique | list | length == ocp_master_fixed_macs | length
+          - ocp_master_fixed_macs | select('match', '^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$') | list | length == ocp_master_fixed_macs | length
+        fail_msg: >-
+          ocp_master_fixed_macs must contain one unique, valid MAC address for
+          each entry in ocp_masters, in the same order.
+      when:
+        - ocp_master_fixed_macs is defined
+        - ocp_master_fixed_macs | length > 0
+      tags:
+        - vm
+        - dns
+        - config
+        - install
+
+    - name: Use configured fixed master MAC addresses
+      ansible.builtin.set_fact:
+        ocp_master_macs: "{{ ocp_master_fixed_macs }}"
+        mac_source: "configured fixed MACs"
+      when:
+        - ocp_master_fixed_macs is defined
+        - ocp_master_fixed_macs | length > 0
+      tags:
+        - vm
+        - dns
+        - config
+        - install
+
+    - name: Extract MAC addresses from existing VMs
+      ansible.builtin.set_fact:
+        ocp_master_macs: >-
+          {%- set macs = [] -%}
+          {%- for master in ocp_masters -%}
+            {%- set vm = existing_vms.resources | selectattr('metadata.name', 'equalto', master.name) | first | default(none) -%}
+            {%- if vm and vm.spec.template.spec.domain.devices.interfaces and vm.spec.template.spec.domain.devices.interfaces[0].macAddress -%}
+              {%- set _ = macs.append(vm.spec.template.spec.domain.devices.interfaces[0].macAddress) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ macs }}
+        mac_source: "existing VMs"
+      when:
+        - ocp_master_fixed_macs | default([]) | length == 0
+        - existing_vms.resources | length > 0
+      tags:
+        - vm
+        - dns
+        - config
+        - install
+
+    # Check for saved master hosts file with MAC addresses
+    - name: Check for saved master hosts file
+      ansible.builtin.stat:
+        path: "{{ ocp_agent_remote_dist_dir }}/ocp-master-hosts.yml"
+      register: saved_hosts_file
+      when: ocp_master_macs is not defined or ocp_master_macs | length == 0
+      tags:
+        - vm
+        - dns
+        - config
+        - install
+
+    - name: Read saved master hosts with MAC addresses
+      ansible.builtin.slurp:
+        src: "{{ ocp_agent_remote_dist_dir }}/ocp-master-hosts.yml"
+      register: saved_hosts_file_content
+      when:
+        - saved_hosts_file.stat.exists | default(false)
+      tags:
+        - vm
+        - dns
+        - config
+        - install
+
+    - name: Parse saved master hosts with MAC addresses
+      ansible.builtin.set_fact:
+        saved_hosts: "{{ saved_hosts_file_content.content | b64decode | from_yaml }}"
+      when:
+        - saved_hosts_file.stat.exists | default(false)
+      tags:
+        - vm
+        - dns
+        - config
+        - install
+
+    - name: Extract MAC addresses from saved hosts file
+      ansible.builtin.set_fact:
+        ocp_master_macs: >-
+          {%- set macs = [] -%}
+          {%- for master in ocp_masters -%}
+            {%- set saved = saved_hosts.ocp_master_hosts | default([]) | selectattr('name', 'equalto', master.name) | first | default(none) -%}
+            {%- if saved and saved.mac_address -%}
+              {%- set _ = macs.append(saved.mac_address) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ macs }}
+        mac_source: "saved hosts file"
+      when:
+        - ocp_master_macs is not defined or ocp_master_macs | length == 0
+        - saved_hosts_file.stat.exists | default(false)
+        - saved_hosts.ocp_master_hosts is defined
+      tags:
+        - vm
+        - dns
+        - config
+        - install
+
+    - name: Generate MAC addresses for new master VMs
+      ansible.builtin.set_fact:
+        ocp_master_macs: >-
+          {%- set macs = [] -%}
+          {%- for i in range(ocp_master_count) -%}
+            {%- set octet_one = '%02x' | format(i) -%}
+            {%- set octet_two = '%02x' | format(range(256) | random) -%}
+            {%- set octet_three = '%02x' | format(range(256) | random) -%}
+            {%- set _ = macs.append('02:00:00:' ~ octet_one ~ ':' ~ octet_two ~ ':' ~ octet_three) -%}
+          {%- endfor -%}
+          {{ macs }}
+        mac_source: "newly generated"
+      when:
+        - ocp_master_macs is not defined or ocp_master_macs | length < 3
+      tags:
+        - vm
+        - dns
+        - install
+
+    - name: Display MAC addresses
+      ansible.builtin.debug:
+        msg: "Master {{ item.0.name }}: {{ item.1 }} ({{ mac_source | default('unknown source') }})"
+      loop: "{{ ocp_masters | zip(ocp_master_macs) | list }}"
+      tags:
+        - vm
+        - install
+
+    # =========================================================================
+    # USE THE CONFIGURED STATIC RENDEZVOUS ADDRESS
+    # =========================================================================
+    - name: Set static rendezvous identity and IP
+      ansible.builtin.set_fact:
+        rendezvous_mac: "{{ ocp_master_macs[0] }}"
+        rendezvous_name: "{{ ocp_masters[0].name }}"
+        rendezvous_ip: "{{ ocp_masters[0].ip_address }}"
+      tags:
+        - vm
+        - config
+        - install
+
+    - name: Display static rendezvous IP
+      ansible.builtin.debug:
+        msg: "Rendezvous IP is statically configured as {{ rendezvous_ip }} for {{ rendezvous_name }} (MAC {{ rendezvous_mac }})"
+      tags:
+        - vm
+        - install
+
+    # =========================================================================
+    # CREATE MASTER VMs (static AgentConfig addresses map to these MACs)
+    # =========================================================================
+    - name: Create master VMs with LVMS storage
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        definition:
+          apiVersion: kubevirt.io/v1
+          kind: VirtualMachine
+          metadata:
+            name: "{{ item.0.name }}"
+            namespace: "{{ ocp_vm_namespace }}"
+            labels:
+              app: openshift-master
+              cluster: "{{ ocp_cluster_name }}"
+              redfish-enabled: "true"
+              role: master
+              rendezvous: "{{ item.0.is_rendezvous | string | lower }}"
+          spec:
+            # All nodes use 'Halted' until boot ISO is configured via Redfish
+            runStrategy: "Halted"
+            template:
+              metadata:
+                labels:
+                  kubevirt.io/domain: "{{ item.0.name }}"
+                  app: openshift-master
+                  cluster: "{{ ocp_cluster_name }}"
+                  redfish-enabled: "true"
+              spec:
+                domain:
+                  rebootPolicy: Terminate
+                  cpu:
+                    cores: "{{ ocp_master_vm.cores | int }}"
+                    sockets: 1
+                    threads: 1
+                  memory:
+                    guest: "{{ ocp_master_vm.memory }}"
+                  devices:
+                    disks:
+                      - name: rootdisk
+                        disk:
+                          bus: virtio
+                        bootOrder: 1  # Default boot from disk - use Redfish BootSourceOverrideEnabled: Once for CD
+                      - name: cloudinitdisk
+                        disk:
+                          bus: virtio
+                    interfaces:
+                      - name: "{{ ocp_physical_network.name }}"
+                        bridge: {}
+                        macAddress: "{{ item.1 }}"
+                  machine:
+                    type: q35
+                  resources:
+                    requests:
+                      memory: "{{ ocp_master_vm.memory }}"
+                networks:
+                  - name: "{{ ocp_physical_network.name }}"
+                    multus:
+                      networkName: "{{ ocp_physical_network.namespace | default('default') }}/{{ ocp_physical_network.name }}"
+                # Readiness probe: run nodeReady.sh inside the guest through the
+                # QEMU guest agent to confirm the node OS, etcd member, and
+                # kubelet are healthy. The script and guest-agent config are
+                # installed by the 99-qemu-agent-master MachineConfig injected
+                # into the agent installer manifests. Together with the
+                # PodDisruptionBudget this prevents a hosting-node drain from
+                # evicting the next control plane VM until the previous one is
+                # healthy again, preserving etcd quorum.
+                readinessProbe:
+                  exec:
+                    command:
+                      - /usr/local/bin/nodeReady.sh
+                  initialDelaySeconds: 300
+                  periodSeconds: 10
+                  failureThreshold: 10
+                terminationGracePeriodSeconds: 180
+                volumes:
+                  - name: rootdisk
+                    dataVolume:
+                      name: "{{ item.0.name }}-rootdisk"
+                  - name: cloudinitdisk
+                    cloudInitNoCloud:
+                      userData: |
+                        #cloud-config
+                        hostname: {{ item.0.name }}
+                        user: core
+                        ssh_authorized_keys:
+                        {% for key in ocp_ssh_authorized_keys %}
+                          - {{ key }}
+                        {% endfor %}
+            dataVolumeTemplates:
+              - metadata:
+                  name: "{{ item.0.name }}-rootdisk"
+                spec:
+                  storage:
+                    accessModes:
+                      - ReadWriteOnce
+                    volumeMode: "{{ ocp_volume_mode | default('Block') }}"
+                    resources:
+                      requests:
+                        storage: "{{ ocp_master_vm.disk_size }}"
+                    storageClassName: "{{ ocp_storage_class }}"
+                  source:
+                    blank: {}
+      loop: "{{ ocp_masters | zip(ocp_master_macs) | list }}"
+      register: vm_creation
+      tags:
+        - vm
+        - install
+
+    # =========================================================================
+    # POD DISRUPTION BUDGET FOR CONTROL PLANE VMs
+    # =========================================================================
+    # Keeps at least (masters - 1) control plane virt-launcher pods available so
+    # a hosting-cluster node drain can only disrupt one control plane VM at a
+    # time. Combined with the readiness probe (which reports Ready only once the
+    # node/etcd is healthy again after it reschedules) this preserves etcd quorum
+    # during hosting cluster maintenance.
+    - name: Create PodDisruptionBudget for control plane VMs
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        definition:
+          apiVersion: policy/v1
+          kind: PodDisruptionBudget
+          metadata:
+            name: "{{ ocp_cluster_name }}-masters"
+            namespace: "{{ ocp_vm_namespace }}"
+            labels:
+              app: openshift-master
+              cluster: "{{ ocp_cluster_name }}"
+          spec:
+            minAvailable: "{{ (ocp_masters | length) - 1 }}"
+            selector:
+              matchLabels:
+                app: openshift-master
+                cluster: "{{ ocp_cluster_name }}"
+      tags:
+        - vm
+        - install
+
+    # =========================================================================
+    # BUILD MASTER HOSTS LIST WITH RENDEZVOUS IP
+    # =========================================================================
+    - name: Build master hosts list with rendezvous IP
+      ansible.builtin.set_fact:
+        ocp_master_hosts: >-
+          {%- set hosts = [] -%}
+          {%- for idx in range(ocp_masters | length) -%}
+            {%- set vm_mac = ocp_master_macs[idx] -%}
+            {%- if ocp_masters[idx].is_rendezvous -%}
+              {%- set _ = hosts.append({
+                  'name': ocp_masters[idx].name,
+                  'role': 'master',
+                  'is_rendezvous': true,
+                  'ip_address': ocp_masters[idx].ip_address,
+                  'mac_address': vm_mac
+                }) -%}
+            {%- else -%}
+              {%- set _ = hosts.append({
+                  'name': ocp_masters[idx].name,
+                  'role': 'master',
+                  'is_rendezvous': false,
+                  'ip_address': ocp_masters[idx].ip_address,
+                  'mac_address': vm_mac
+                }) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ hosts }}
+      tags:
+        - vm
+        - dns
+        - install
+
+    - name: Display detected VM information
+      ansible.builtin.debug:
+        msg: |
+          VM: {{ item.name }}
+          IP: {{ item.ip_address }}
+          MAC: {{ item.mac_address }}
+          Rendezvous: {{ item.is_rendezvous }}
+      loop: "{{ ocp_master_hosts }}"
+      tags:
+        - vm
+        - dns
+        - install
+
+    # =========================================================================
+    # =========================================================================
+    # SAVE MASTER HOST INFO
+    # =========================================================================
+    - name: Create dist directory for generated files
+      ansible.builtin.file:
+        path: "{{ ocp_agent_remote_dist_dir }}"
+        state: directory
+        mode: '0755'
+      tags:
+        - dns
+        - config
+        - install
+
+    - name: Save master hosts information to file
+      ansible.builtin.copy:
+        content: |
+          ---
+          ocp_master_hosts:
+          {{ ocp_master_hosts | to_nice_yaml | indent(2, first=true) }}
+        dest: "{{ ocp_agent_remote_dist_dir }}/ocp-master-hosts.yml"
+        mode: '0644'
+      when: ocp_master_hosts is defined
+      tags:
+        - dns
+        - config
+        - install
+
+
+# =============================================================================
+# DNS RECORDS ARE MANAGED BY IT
+# =============================================================================
+- name: Leave target cluster DNS records unchanged
+  hosts: bastion
+  gather_facts: false
+  become: false
+
+  tasks:
+    - name: Report pre-provisioned IT DNS records
+      ansible.builtin.debug:
+        msg: >-
+          IT-managed DNS is in use. The playbook will not SSH to a DNS VM or
+          modify records. Target nodes use static DNS resolvers from the
+          profile: {{ ocp_dns_servers | join(', ') }}.
+      tags:
+        - dns
+        - install
+
+
+# =============================================================================
+# UPDATE KUBEVIRT-REDFISH CONFIGURATION
+# =============================================================================
+- name: Update kubevirt-redfish for OpenShift VMs
+  hosts: bastion
+  gather_facts: false
+  become: false
+  vars:
+    kubeconfig: "{{ hosting_kubeconfig_remote_path }}"
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  pre_tasks:
+    - name: Stage hosting cluster credentials on bastion
+      ansible.builtin.import_tasks: tasks/stage-runner-assets.yml
+      tags: [always]
+
+  tasks:
+    - name: Add OpenShift namespace to kubevirt-redfish chassis
+      ansible.builtin.set_fact:
+        updated_chassis: "{{ redfish_chassis + redfish_additional_chassis }}"
+      tags:
+        - redfish
+        - install
+
+    - name: Update kubevirt-redfish Secret
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          type: Opaque
+          metadata:
+            name: kubevirt-redfish-secret
+            namespace: "{{ redfish_namespace }}"
+            labels:
+              app.kubernetes.io/name: kubevirt-redfish
+              app.kubernetes.io/component: secret
+              app.kubernetes.io/managed-by: ansible
+          stringData:
+            config.yaml: |
+              server:
+                host: "{{ redfish_server.host }}"
+                port: {{ redfish_server.port }}
+                tls:
+                  enabled: {{ redfish_server.tls.enabled | lower }}
+
+              system_id_convention: "{{ redfish_server.system_id_convention }}"
+
+              chassis:
+              {% for chassis in updated_chassis %}
+                - name: "{{ chassis.name }}"
+                  namespace: "{{ chassis.namespace }}"
+                  service_account: "{{ chassis.service_account }}"
+                  description: "{{ chassis.description }}"
+              {% if chassis.vm_selector is defined %}
+                  vm_selector:
+              {% if chassis.vm_selector.labels is defined %}
+                    labels:
+              {% for key, value in chassis.vm_selector.labels.items() %}
+                      {{ key }}: "{{ value }}"
+              {% endfor %}
+              {% endif %}
+              {% endif %}
+              {% endfor %}
+
+              authentication:
+                users:
+              {% for user in redfish_authentication.users %}
+                  - username: "{{ user.username }}"
+                    password: "{{ user.password }}"
+                    chassis: [{% for c in user.chassis %}"{{ c }}"{% if not loop.last %}, {% endif %}{% endfor %}, "{{ ocp_cluster_name }}"]
+              {% endfor %}
+
+              kubevirt:
+                api_version: "{{ redfish_kubevirt.api_version }}"
+                timeout: {{ redfish_kubevirt.timeout }}
+                allow_insecure_tls: {{ redfish_kubevirt.allow_insecure_tls | lower }}
+
+              datavolume:
+                storage_size: "{{ redfish_datavolume.storage_size }}"
+                allow_insecure_tls: {{ redfish_datavolume.allow_insecure_tls | lower }}
+                storage_class: "{{ redfish_datavolume.storage_class }}"
+                vm_update_timeout: "{{ redfish_datavolume.vm_update_timeout }}"
+                iso_download_timeout: "{{ redfish_datavolume.iso_download_timeout }}"
+                helper_image: "{{ redfish_datavolume.helper_image }}"
+      no_log: true
+      tags:
+        - redfish
+        - install
+
+    # NOTE: use a freshly evaluated timestamp (via lookup), NOT
+    # ansible_facts.date_time which is served from the fact cache and is
+    # therefore identical on every run. A constant annotation value means the
+    # pod template never changes, so no rollout happens and kubevirt-redfish
+    # keeps running with the previous config.yaml (e.g. the old storage_class).
+    - name: Restart kubevirt-redfish deployment
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        definition:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: kubevirt-redfish
+            namespace: "{{ redfish_namespace }}"
+          spec:
+            template:
+              metadata:
+                annotations:
+                  kubectl.kubernetes.io/restartedAt: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
+      tags:
+        - redfish
+        - install
+
+    - name: Wait for kubevirt-redfish rollout to complete
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: apps/v1
+        kind: Deployment
+        name: kubevirt-redfish
+        namespace: "{{ redfish_namespace }}"
+      register: redfish_rollout
+      until:
+        - redfish_rollout.resources | length > 0
+        - redfish_rollout.resources[0].status.observedGeneration | default(0) >= redfish_rollout.resources[0].metadata.generation
+        - redfish_rollout.resources[0].status.updatedReplicas | default(0) == redfish_rollout.resources[0].spec.replicas
+        - redfish_rollout.resources[0].status.availableReplicas | default(0) == redfish_rollout.resources[0].spec.replicas
+      retries: 30
+      delay: 5
+      tags:
+        - redfish
+        - install
+
+    - name: Create ClusterRoleBinding for OpenShift namespace
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        definition:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: kubevirt-redfish-binding
+            namespace: "{{ ocp_vm_namespace }}"
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: "{{ redfish_rbac.cluster_role_name }}"
+          subjects:
+            - kind: ServiceAccount
+              name: "{{ redfish_rbac.service_account_name }}"
+              namespace: "{{ redfish_namespace }}"
+      tags:
+        - redfish
+        - install
+
+
+# =============================================================================
+# GENERATE INSTALLER CONFIGURATION FILES
+# =============================================================================
+- name: Generate Agent-Based Installer Configuration
+  hosts: bastion
+  gather_facts: true
+  become: false
+  vars:
+    kubeconfig: "{{ hosting_kubeconfig_remote_path }}"
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  pre_tasks:
+    - name: Stage hosting credentials and target pull secret on bastion
+      ansible.builtin.import_tasks: tasks/stage-runner-assets.yml
+      vars:
+        stage_pull_secret: true
+      tags: [always]
+
+  tasks:
+    - name: Check for existing installer state (resume mode)
+      # When resuming an installation (--tags install), the configs must NOT
+      # be regenerated: openshift-install consumes install-config.yaml,
+      # agent-config.yaml and the openshift/ manifests dir when creating the
+      # image, and wait-for requires the directory to stay in that
+      # post-create-image state.
+      ansible.builtin.stat:
+        path: "{{ ocp_install_dir }}/.openshift_install_state.json"
+      register: config_install_state_file
+      tags:
+        - config
+        - install
+
+    - name: Read master hosts information
+      ansible.builtin.slurp:
+        src: "{{ ocp_agent_remote_dist_dir }}/ocp-master-hosts.yml"
+      register: master_hosts_file_content
+      tags:
+        - config
+        - install
+
+    - name: Parse master hosts information
+      ansible.builtin.set_fact:
+        ocp_master_hosts: "{{ (master_hosts_file_content.content | b64decode | from_yaml).ocp_master_hosts }}"
+      tags:
+        - config
+        - install
+
+    - name: Validate static node IP and IT DNS configuration
+      ansible.builtin.assert:
+        that:
+          - ocp_dns_servers | length > 0
+          - ocp_masters | selectattr('ip_address', 'defined') | list | length == ocp_masters | length
+          - ocp_machine_network_gateway | length > 0
+        fail_msg: >-
+          Set ocp_dns_servers to the IT DNS resolver IP(s), and ensure every
+          ocp_masters entry has a static ip_address and the machine network
+          gateway is correct before generating the AgentConfig.
+      tags:
+        - config
+        - install
+
+    - name: Create install directory
+      ansible.builtin.file:
+        path: "{{ ocp_install_dir }}"
+        state: directory
+        mode: '0755'
+      tags:
+        - config
+        - install
+
+    - name: Check if pull secret exists
+      ansible.builtin.stat:
+        path: "{{ ocp_pull_secret_remote_path }}"
+      register: pull_secret_check
+      tags:
+        - config
+        - install
+
+    - name: Read pull secret
+      ansible.builtin.slurp:
+        src: "{{ ocp_pull_secret_remote_path }}"
+      register: pull_secret_content
+      no_log: true
+      when: pull_secret_check.stat.exists
+      tags:
+        - config
+        - install
+
+    - name: Set pull secret variable
+      ansible.builtin.set_fact:
+        ocp_pull_secret: "{{ (pull_secret_content.content | b64decode | from_json) | to_json }}"
+      when: pull_secret_check.stat.exists
+      no_log: true
+      tags:
+        - config
+        - install
+
+    - name: Generate install-config.yaml
+      # Skipped in resume mode: regenerating the consumed configs breaks
+      # openshift-install wait-for (it requires the post-create-image state).
+      ansible.builtin.template:
+        src: templates/openshift-agent-install/install-config.yaml.j2
+        dest: "{{ ocp_install_dir }}/install-config.yaml"
+        mode: '0600'
+      when: not config_install_state_file.stat.exists | default(false)
+      tags:
+        - config
+        - install
+
+    - name: Generate agent-config.yaml
+      ansible.builtin.template:
+        src: templates/openshift-agent-install/agent-config.yaml.j2
+        dest: "{{ ocp_install_dir }}/agent-config.yaml"
+        mode: '0600'
+      when: not config_install_state_file.stat.exists | default(false)
+      tags:
+        - config
+        - install
+
+    # The agent-based installer picks up extra manifests from the openshift/
+    # subdirectory of the install dir. Inject the MachineConfig that installs the
+    # qemu-guest-agent config, the nodeReady.sh readiness-probe reader, and the
+    # ocp-node-health writer + timer used by the node readiness probe. One copy
+    # per pool: the master copy backs the control plane VM probes immediately;
+    # the worker copy is applied now so virtual workers joining later (playbook
+    # 06) pick it up from the worker pool.
+    - name: Create openshift manifests directory for extra manifests
+      ansible.builtin.file:
+        path: "{{ ocp_install_dir }}/openshift"
+        state: directory
+        mode: '0755'
+      when: not config_install_state_file.stat.exists | default(false)
+      tags:
+        - config
+        - install
+
+    - name: Inject qemu-guest-agent MachineConfig for readiness probe (master and worker pools)
+      ansible.builtin.template:
+        src: templates/openshift-agent-install/99-qemu-agent.yaml.j2
+        dest: "{{ ocp_install_dir }}/openshift/99-qemu-agent-{{ item }}.yaml"
+        mode: '0644'
+      loop:
+        - master
+        - worker
+      vars:
+        qemu_mc_role: "{{ item }}"
+      when: not config_install_state_file.stat.exists | default(false)
+      tags:
+        - config
+        - install
+
+    - name: Display summary
+      ansible.builtin.debug:
+        msg: |
+          ============================================================
+          OpenShift Agent-Based Installation Prepared!
+          ============================================================
+
+          Cluster Name: {{ ocp_cluster_name }}
+          Base Domain: {{ ocp_base_domain }}
+          Cluster FQDN: {{ ocp_cluster_name }}.{{ ocp_base_domain }}
+
+          Master Nodes:
+          {% for host in ocp_master_hosts %}
+            - {{ host.name }}: {{ host.ip_address }} (MAC: {{ host.mac_address }}){% if host.is_rendezvous %} [RENDEZVOUS]{% endif %}
+          {% endfor %}
+
+          Rendezvous IP: {{ rendezvous_ip }}
+
+          IT-managed DNS records (not modified by this playbook):
+            - api.{{ ocp_cluster_name }}.{{ ocp_base_domain }} -> {{ ocp_api_vip }}
+            - api-int.{{ ocp_cluster_name }}.{{ ocp_base_domain }} -> {{ ocp_api_vip }}
+            - *.apps.{{ ocp_cluster_name }}.{{ ocp_base_domain }} -> {{ ocp_ingress_vip }}
+
+          Generated Files:
+            - {{ ocp_install_dir }}/install-config.yaml
+            - {{ ocp_install_dir }}/agent-config.yaml
+
+          Next Steps:
+          1. {% if not pull_secret_check.stat.exists %}Download pull secret from
+             https://console.redhat.com/openshift/install/pull-secret
+             Save to: {{ ocp_pull_secret_path }}
+             {% endif %}
+          2. Download openshift-install for agent-based installer:
+             curl -O https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable-{{ ocp_version }}/openshift-install-linux.tar.gz
+
+          3. Generate agent ISO:
+             openshift-install agent create image --dir={{ ocp_install_dir }}
+
+          4. Power off VMs and attach ISO via Redfish:
+             curl -kX POST -u admin:admin123 \\
+               {{ 'https://kubevirt-redfish-kubevirt-redfish.apps.<cluster>/redfish/v1/Systems/'
+               ~ ocp_vm_namespace ~ '.' ~ ocp_masters[0].name
+               ~ '/Actions/ComputerSystem.Reset' }} \\
+               -H "Content-Type: application/json" -d '{"ResetType": "Off"}'
+
+          5. Boot VMs from agent ISO and monitor installation:
+             openshift-install agent wait-for bootstrap-complete --dir={{ ocp_install_dir }}
+             openshift-install agent wait-for install-complete --dir={{ ocp_install_dir }}
+      tags:
+        - config
+        - install
+
+
+# =============================================================================
+# OPTIONAL: RUN INSTALLATION (use with --tags install)
+# =============================================================================
+- name: Run OpenShift Agent-Based Installation (use with --tags install)
+  hosts: bastion
+  gather_facts: true
+  become: false
+  vars:
+    kubeconfig: "{{ hosting_kubeconfig_remote_path }}"
+    ocp_installer_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ ocp_version }}"
+    ocp_client_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ ocp_version }}"
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  pre_tasks:
+    - name: Stage hosting credentials and target pull secret on bastion
+      ansible.builtin.import_tasks: tasks/stage-runner-assets.yml
+      vars:
+        stage_pull_secret: true
+      tags: [always]
+
+  tasks:
+    # =========================================================================
+    # PREREQUISITES
+    # =========================================================================
+    - name: Check target cluster pull secret before install
+      ansible.builtin.stat:
+        path: "{{ ocp_pull_secret_remote_path }}"
+      register: pull_secret_install_check
+      tags:
+        - never
+        - install
+
+    - name: Require pull secret before generating ISO
+      ansible.builtin.assert:
+        that:
+          - ocp_pull_secret_remote_path | length > 0
+          - pull_secret_install_check.stat.exists
+        fail_msg: >-
+          Pull secret was not staged at {{ ocp_pull_secret_remote_path }}. Set
+          OCP_PULL_SECRET_PATH or -e ocp_pull_secret_path=/path/to/pull-secret.json.
+      tags:
+        - never
+        - install
+
+    - name: Create bin directory
+      ansible.builtin.file:
+        path: "{{ ocp_agent_remote_dist_dir }}/bin"
+        state: directory
+        mode: '0755'
+      tags:
+        - never
+        - install
+
+    # =========================================================================
+    # DOWNLOAD OPENSHIFT INSTALLER AND CLIENT
+    # =========================================================================
+    - name: Check if openshift-install exists
+      ansible.builtin.stat:
+        path: "{{ ocp_agent_remote_bin_dir }}/openshift-install"
+      register: installer_check
+      tags:
+        - never
+        - install
+
+    - name: Get version of existing openshift-install
+      ansible.builtin.command:
+        cmd: "{{ ocp_agent_remote_bin_dir }}/openshift-install version"
+      register: existing_installer_version
+      changed_when: false
+      failed_when: false
+      when: installer_check.stat.exists
+      tags:
+        - never
+        - install
+
+    # Re-download when the binary is missing OR its version does not match the
+    # requested ocp_version. Without this a stale installer from a previous run
+    # (e.g. an earlier RC) is silently reused and builds an ISO for the wrong
+    # release.
+    - name: Determine whether openshift-install must be (re)downloaded
+      ansible.builtin.set_fact:
+        installer_needs_download: >-
+          {{ (not installer_check.stat.exists) or
+             (ocp_version not in (existing_installer_version.stdout | default(''))) }}
+      tags:
+        - never
+        - install
+
+    - name: Remove stale openshift-install binary (version mismatch)
+      ansible.builtin.file:
+        path: "{{ ocp_agent_remote_bin_dir }}/openshift-install"
+        state: absent
+      when:
+        - installer_check.stat.exists
+        - installer_needs_download | bool
+      tags:
+        - never
+        - install
+
+    - name: Download openshift-install
+      ansible.builtin.unarchive:
+        src: "{{ ocp_installer_url }}/openshift-install-linux.tar.gz"
+        dest: "{{ ocp_agent_remote_dist_dir }}/bin"
+        remote_src: true
+        mode: '0755'
+      when: installer_needs_download | bool
+      tags:
+        - never
+        - install
+
+    - name: Check if oc client exists
+      ansible.builtin.stat:
+        path: "{{ ocp_agent_remote_bin_dir }}/oc"
+      register: oc_check
+      tags:
+        - never
+        - install
+
+    - name: Download oc client
+      ansible.builtin.unarchive:
+        src: "{{ ocp_client_url }}/openshift-client-linux.tar.gz"
+        dest: "{{ ocp_agent_remote_dist_dir }}/bin"
+        remote_src: true
+        mode: '0755'
+      when: not oc_check.stat.exists
+      tags:
+        - never
+        - install
+
+    - name: Display installer version
+      ansible.builtin.command:
+        cmd: "{{ ocp_agent_remote_bin_dir }}/openshift-install version"
+      register: installer_version
+      changed_when: false
+      tags:
+        - never
+        - install
+
+    - name: Show installer version
+      ansible.builtin.debug:
+        msg: "{{ installer_version.stdout_lines }}"
+      tags:
+        - never
+        - install
+
+    - name: Detect nightly installer build
+      ansible.builtin.set_fact:
+        is_nightly_install: "{{ 'nightly' in (installer_version.stdout_lines | join(' ') | lower) }}"
+      tags:
+        - never
+        - install
+
+    - name: Check nmstatectl is available on bastion
+      ansible.builtin.command:
+        argv: [nmstatectl, --version]
+      register: nmstatectl_check
+      changed_when: false
+      failed_when: false
+      tags:
+        - never
+        - install
+
+    - name: Require nmstatectl for AgentConfig network validation
+      ansible.builtin.assert:
+        that: nmstatectl_check.rc == 0
+        fail_msg: >-
+          nmstatectl is required on bastion to validate the static AgentConfig network.
+          Install the nmstate package on bastion (for example,
+          dnf install nmstate) and rerun the playbook.
+      tags:
+        - never
+        - install
+
+    - name: Warn about nightly build signature policy
+      ansible.builtin.debug:
+        msg: >-
+          Nightly installer detected. A MachineConfig will be injected into the
+          install dir to disable art-dev sigstore signature checks at ignition
+          time, before MCO bootstrap runs.
+      when: is_nightly_install | default(false) | bool
+      tags:
+        - never
+        - install
+
+    # =========================================================================
+    # GENERATE AGENT ISO
+    # =========================================================================
+    - name: Check if agent ISO already exists
+      ansible.builtin.stat:
+        path: "{{ ocp_install_dir }}/agent.x86_64.iso"
+      register: iso_check
+      tags:
+        - never
+        - install
+
+    - name: Backup install-config.yaml (consumed by installer)
+      ansible.builtin.copy:
+        src: "{{ ocp_install_dir }}/install-config.yaml"
+        dest: "{{ ocp_install_dir }}/install-config.yaml.backup"
+        mode: '0600'
+      when: not iso_check.stat.exists
+      tags:
+        - never
+        - install
+
+    - name: Backup agent-config.yaml (consumed by installer)
+      ansible.builtin.copy:
+        src: "{{ ocp_install_dir }}/agent-config.yaml"
+        dest: "{{ ocp_install_dir }}/agent-config.yaml.backup"
+        mode: '0600'
+      when: not iso_check.stat.exists
+      tags:
+        - never
+        - install
+
+    - name: Generate agent ISO
+      ansible.builtin.command:
+        argv:
+          - "{{ ocp_agent_remote_bin_dir }}/openshift-install"
+          - agent
+          - create
+          - image
+          - "--dir={{ ocp_install_dir }}"
+      environment: "{{ {'OPENSHIFT_INSTALL_EXPERIMENTAL_DISABLE_IMAGE_POLICY': 'true'} if (is_nightly_install | default(false) | bool) else {} }}"
+      changed_when: true
+      when: not iso_check.stat.exists
+      tags:
+        - never
+        - install
+
+    - name: Verify agent ISO was created
+      ansible.builtin.stat:
+        path: "{{ ocp_install_dir }}/agent.x86_64.iso"
+      register: iso_created
+      failed_when: not iso_created.stat.exists
+      tags:
+        - never
+        - install
+
+    - name: Display ISO information
+      ansible.builtin.debug:
+        msg: |
+          Agent ISO created successfully!
+          Path: {{ ocp_install_dir }}/agent.x86_64.iso
+          Size: {{ (iso_created.stat.size / 1024 / 1024) | round(2) }} MB
+      tags:
+        - never
+        - install
+
+    # =========================================================================
+    # UPLOAD ISO TO THE BASTION HTTP STORE
+    # =========================================================================
+    - name: Set Agent ISO URL for bastion HTTP store
+      ansible.builtin.set_fact:
+        agent_iso_url: "{{ agent_iso_http_url }}"
+        agent_iso_filename: "agent.x86_64.iso"
+      tags:
+        - never
+        - install
+        - upload_iso
+        - boot
+
+    - name: Display bastion HTTP upload destination
+      ansible.builtin.debug:
+        msg: |
+          Uploading Agent ISO to the bastion HTTP store.
+          Bastion: {{ agent_iso_http_host }}
+          HTTP: {{ agent_iso_http_port }}
+          Directory: {{ agent_iso_http_dir }}
+          ISO URL: {{ agent_iso_url }}
+      tags:
+        - never
+        - install
+        - upload_iso
+
+# =============================================================================
+# UPLOAD AGENT ISO TO BASTION HTTP STORE
+# =============================================================================
+- name: Upload Agent ISO to bastion
+  hosts: bastion
+  gather_facts: false
+  become: true
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  tasks:
+    - name: Ensure HTTP store directory exists
+      ansible.builtin.file:
+        path: "{{ agent_iso_http_dir }}"
+        state: directory
+        mode: '0755'
+      tags:
+        - never
+        - install
+        - upload_iso
+
+    - name: Remove previous Agent ISO to free space
+      ansible.builtin.file:
+        path: "{{ agent_iso_http_dir }}/agent.x86_64.iso"
+        state: absent
+      tags:
+        - never
+        - install
+        - upload_iso
+
+    - name: Upload Agent ISO to bastion HTTP store
+      ansible.builtin.copy:
+        src: "{{ ocp_install_dir }}/agent.x86_64.iso"
+        dest: "{{ agent_iso_http_dir }}/agent.x86_64.iso"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0644'
+      tags:
+        - never
+        - install
+        - upload_iso
+
+    - name: Verify Agent ISO exists on bastion
+      ansible.builtin.stat:
+        path: "{{ agent_iso_http_dir }}/agent.x86_64.iso"
+      register: iso_on_server
+      tags:
+        - never
+        - install
+        - upload_iso
+
+    - name: Display Agent ISO upload result
+      ansible.builtin.debug:
+        msg: |
+          Agent ISO uploaded successfully.
+          Path: {{ agent_iso_http_dir }}/agent.x86_64.iso
+          URL: {{ agent_iso_url }}
+          Size: {{ (iso_on_server.stat.size / 1024 / 1024) | round(2) }} MB
+      when: iso_on_server.stat.exists
+      tags:
+        - never
+        - install
+        - upload_iso
+
+
+# =============================================================================
+# CONTINUE INSTALLATION ON BASTION
+# =============================================================================
+- name: Continue OpenShift Installation
+  hosts: bastion
+  gather_facts: false
+  become: false
+  vars:
+    kubeconfig: "{{ hosting_kubeconfig_remote_path }}"
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  pre_tasks:
+    - name: Stage hosting cluster credentials on bastion
+      ansible.builtin.import_tasks: tasks/stage-runner-assets.yml
+      tags: [always]
+
+  tasks:
+    - name: Verify ISO is accessible via HTTP
+      ansible.builtin.uri:
+        url: "{{ agent_iso_http_url }}"
+        method: HEAD
+        status_code: 200
+        timeout: 10
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+      register: iso_http_check
+      retries: 3
+      delay: 5
+      failed_when: false
+      tags:
+        - never
+        - install
+        - upload_iso
+
+    - name: Warn if HTTP verification failed (may be network isolation)
+      ansible.builtin.debug:
+        msg: |
+          Bastion could not verify ISO access at {{ agent_iso_http_url }}.
+          HTTP status: {{ iso_http_check.status | default('unavailable') }}.
+          Error: {{ iso_http_check.msg | default('no response') }}
+          A cluster-side HTTP check is still required before Redfish media insertion.
+      when: iso_http_check.failed | default(false)
+      tags:
+        - never
+        - install
+        - upload_iso
+
+    - name: Display successful bastion HTTP verification
+      ansible.builtin.debug:
+        msg: |
+          Bastion received HTTP 200 for the Agent ISO.
+          URL: {{ agent_iso_http_url }}
+      when: not (iso_http_check.failed | default(false))
+      tags:
+        - never
+        - install
+        - upload_iso
+
+    - name: Verify Agent ISO from the hosting cluster network
+      tags:
+        - never
+        - install
+        - upload_iso
+      block:
+        - name: Create temporary HTTP probe pod
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig }}"
+            validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: ocp-agent-http-probe
+                namespace: "{{ redfish_namespace }}"
+                labels:
+                  app.kubernetes.io/name: ocp-agent-http-probe
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: probe
+                    image: "{{ agent_iso_probe_image }}"
+                    command: ["/bin/sh", "-c", "sleep 3600"]
+
+        - name: Wait for temporary HTTP probe pod
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ kubeconfig }}"
+            validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+            api_version: v1
+            kind: Pod
+            name: ocp-agent-http-probe
+            namespace: "{{ redfish_namespace }}"
+          register: iso_probe_pod
+          until: >-
+            iso_probe_pod.resources | length > 0 and
+            (iso_probe_pod.resources[0].status.conditions | default([])
+              | selectattr('type', 'equalto', 'Ready')
+              | selectattr('status', 'equalto', 'True') | list | length > 0)
+          retries: 30
+          delay: 5
+
+        - name: Request ISO from a hosting cluster pod
+          kubernetes.core.k8s_exec:
+            kubeconfig: "{{ kubeconfig }}"
+            validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+            namespace: "{{ redfish_namespace }}"
+            pod: ocp-agent-http-probe
+            container: probe
+            command:
+              - /bin/sh
+              - -c
+              - "curl -fI --max-time 20 {{ agent_iso_http_url | quote }}"
+          register: cluster_iso_http_check
+
+        - name: Require HTTP 200 from the hosting cluster
+          ansible.builtin.assert:
+            that:
+              - cluster_iso_http_check.rc == 0
+              - cluster_iso_http_check.stdout is search(' 200 ')
+            fail_msg: >-
+              Hosting-cluster pod could not retrieve {{ agent_iso_http_url }}.
+              curl output: {{ cluster_iso_http_check.stdout | default('') }}
+              {{ cluster_iso_http_check.stderr | default('') }}
+      always:
+        - name: Remove temporary HTTP probe pod
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig }}"
+            validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+            state: absent
+            api_version: v1
+            kind: Pod
+            name: ocp-agent-http-probe
+            namespace: "{{ redfish_namespace }}"
+    - name: Set agent_iso_url from bastion HTTP configuration
+      ansible.builtin.set_fact:
+        agent_iso_url: "{{ agent_iso_http_url }}"
+      when: agent_iso_url is not defined
+      tags:
+        - never
+        - install
+        - upload_iso
+        - boot
+
+    # For boot-only runs, use the same bastion-hosted Agent ISO URL.
+    - name: Set agent_iso_url for boot-only runs
+      ansible.builtin.set_fact:
+        agent_iso_url: "{{ agent_iso_http_url }}"
+      when: agent_iso_url is not defined
+      tags:
+        - never
+        - boot
+
+    # =========================================================================
+    # ATTACH ISO VIA REDFISH AND BOOT VMs
+    # =========================================================================
+    - name: Get Redfish route
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: route.openshift.io/v1
+        kind: Route
+        name: kubevirt-redfish
+        namespace: "{{ redfish_namespace }}"
+      register: redfish_route_info
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Set Redfish URL
+      ansible.builtin.set_fact:
+        redfish_base_url: "https://{{ redfish_route_info.resources[0].spec.host }}"
+        redfish_user: "{{ redfish_authentication.users[0].username }}"
+        redfish_password: "{{ redfish_authentication.users[0].password }}"
+        redfish_verify_ssl: "{{ not (ocp_bmc.insecure | default(false)) }}"
+      no_log: true
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display Redfish connection info
+      ansible.builtin.debug:
+        msg: |
+          Using Redfish API at: {{ redfish_base_url }}
+          Attaching ISO: {{ agent_iso_url }}
+          Masters to boot: {{ ocp_masters | map(attribute='name') | list | join(', ') }}
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Get existing boot ISO PVC names
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: v1
+        kind: PersistentVolumeClaim
+        namespace: "{{ ocp_vm_namespace }}"
+      register: existing_bootiso_pvcs
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Remove orphaned boot ISO directories from the NFS export
+      # kubevirt-redfish creates a new bootiso PVC (and NFS directory) on
+      # every media insert. Directories whose PVC no longer exists are
+      # stale (previous installs, failed attempts) and accumulate until
+      # the NFS volume fills up. Keep only directories belonging to
+      # currently existing PVCs. Uses raw so it works even when the disk
+      # is full (rm frees space).
+      ansible.builtin.raw: >-
+        cd {{ nfs_export_dir }}/{{ ocp_vm_namespace }} 2>/dev/null || exit 0;
+        keep='{{ existing_bootiso_pvcs.resources | map(attribute='metadata.name') | join(' ') }}';
+        for d in */; do d=${d%/};
+        case " $keep " in *" $d "*) ;;
+        *) rm -rf "$d" && echo "removed stale bootiso directory: $d";; esac;
+        done; echo done
+      delegate_to: "{{ nfs_maintenance_host | default('localhost', true) }}"
+      vars:
+        ansible_user: "{{ nfs_maintenance_user }}"
+        ansible_ssh_private_key_file: "{{ nfs_maintenance_ssh_private_key_file }}"
+        ansible_ssh_common_args: '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+      register: orphan_bootiso_cleanup
+      changed_when: "'removed stale bootiso directory' in orphan_bootiso_cleanup.stdout | default('')"
+      when: nfs_maintenance_host | default('') | length > 0
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Eject any stale virtual media before inserting (clears stale ConnectedVia-Applet state)
+      ansible.builtin.uri:
+        url: "{{ redfish_base_url }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ item.name }}/VirtualMedia/Cd/Actions/VirtualMedia.EjectMedia"
+        method: POST
+        user: "{{ redfish_user }}"
+        password: "{{ redfish_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        body_format: json
+        body: {}
+        status_code: [200, 202, 204, 400, 500]
+      loop: "{{ ocp_masters }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Insert Virtual Media (attach ISO) to each master
+      ansible.builtin.uri:
+        url: "{{ redfish_base_url }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ item.name }}/VirtualMedia/Cd/Actions/VirtualMedia.InsertMedia"
+        method: POST
+        user: "{{ redfish_user }}"
+        password: "{{ redfish_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        body_format: json
+        body:
+          Image: "{{ agent_iso_url }}"
+          Inserted: true
+          WriteProtected: true
+        status_code: [200, 202, 204]
+      loop: "{{ ocp_masters }}"
+      register: insert_media_result
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display insert media results
+      ansible.builtin.debug:
+        msg: "{{ item.item.name }}: status={{ item.status }}"
+      loop: "{{ insert_media_result.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    # =========================================================================
+    # TRIGGER PVC BINDING FOR WAITFORFIRSTCONSUMER STORAGE CLASSES
+    # =========================================================================
+    # LVMS uses WaitForFirstConsumer binding mode. PVCs won't bind until a pod
+    # references them. CDI with blank DataVolumes and volume populators also
+    # requires PVCs to be bound before the populator pod can be created.
+    # The binder pod triggers binding for ALL pending PVCs in the namespace.
+    - name: Wait for all boot ISO PVCs to be created
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: v1
+        kind: PersistentVolumeClaim
+        namespace: "{{ ocp_vm_namespace }}"
+      register: all_pvcs
+      until: >-
+        (all_pvcs.resources
+          | selectattr('metadata.name', 'match', '.*-bootiso-.*')
+          | list | length) >= (ocp_masters | length)
+      retries: 30
+      delay: 5
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Filter all pending PVCs
+      ansible.builtin.set_fact:
+        pending_pvcs: "{{ all_pvcs.resources | selectattr('status.phase', 'equalto', 'Pending') | list }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display pending PVCs needing binding
+      ansible.builtin.debug:
+        msg: "Found {{ pending_pvcs | length }} pending PVC(s) that need binding: {{ pending_pvcs | map(attribute='metadata.name') | list }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Build PVC binder pod volumes list
+      ansible.builtin.set_fact:
+        pvc_binder_volumes: >-
+          {%- set volumes = [] -%}
+          {%- for pvc in pending_pvcs -%}
+            {%- set _ = volumes.append({
+                'name': 'disk-' ~ loop.index0,
+                'persistentVolumeClaim': {'claimName': pvc.metadata.name}
+              }) -%}
+          {%- endfor -%}
+          {{ volumes }}
+        pvc_binder_volume_devices: >-
+          {%- set devices = [] -%}
+          {%- for pvc in pending_pvcs -%}
+            {%- set _ = devices.append({
+                'name': 'disk-' ~ loop.index0,
+                'devicePath': '/dev/disk' ~ loop.index0
+              }) -%}
+          {%- endfor -%}
+          {{ devices }}
+      when: pending_pvcs | length > 0
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Create temporary pod to trigger PVC binding
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: pvc-binder
+            namespace: "{{ ocp_vm_namespace }}"
+          spec:
+            restartPolicy: Never
+            terminationGracePeriodSeconds: 0
+            containers:
+              - name: binder
+                image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+                command: ["/bin/sh", "-c", "echo 'PVCs bound successfully' && sleep 5"]
+                volumeDevices: "{{ pvc_binder_volume_devices }}"
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop:
+                      - ALL
+                  runAsNonRoot: true
+                  seccompProfile:
+                    type: "RuntimeDefault"
+            volumes: "{{ pvc_binder_volumes }}"
+      when: pending_pvcs | length > 0
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Wait for PVC binder pod to complete
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: v1
+        kind: Pod
+        name: pvc-binder
+        namespace: "{{ ocp_vm_namespace }}"
+      register: binder_pod
+      until:
+        - binder_pod.resources | length > 0
+        - binder_pod.resources[0].status.phase in ['Succeeded', 'Failed']
+      retries: 60
+      delay: 10
+      when: pending_pvcs | length > 0
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display PVC binder pod status
+      ansible.builtin.debug:
+        msg: "PVC binder pod completed with status: {{ binder_pod.resources[0].status.phase | default('Unknown') }}"
+      when: pending_pvcs | length > 0
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Delete PVC binder pod
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: absent
+        api_version: v1
+        kind: Pod
+        name: pvc-binder
+        namespace: "{{ ocp_vm_namespace }}"
+      when: pending_pvcs | length > 0
+      tags:
+        - never
+        - install
+        - boot
+
+    # Re-insert after PVC binding: the DataVolume binding update to the VM spec
+    # can reset the VirtualMedia state on slow-binding VMs (consistently master-2).
+    - name: Re-insert Virtual Media after PVC binding (recovers any reset from DV binding)
+      ansible.builtin.uri:
+        url: "{{ redfish_base_url }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ item.name }}/VirtualMedia/Cd/Actions/VirtualMedia.InsertMedia"
+        method: POST
+        user: "{{ redfish_user }}"
+        password: "{{ redfish_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        body_format: json
+        body:
+          Image: "{{ agent_iso_url }}"
+          Inserted: true
+          WriteProtected: true
+        status_code: [200, 202, 204]
+      loop: "{{ ocp_masters }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    # Only now check the media insertion status
+    - name: Verify virtual media is properly inserted on each master
+      ansible.builtin.uri:
+        url: "{{ redfish_base_url }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ item.name }}/VirtualMedia/Cd"
+        method: GET
+        user: "{{ redfish_user }}"
+        password: "{{ redfish_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        status_code: [200]
+      loop: "{{ ocp_masters }}"
+      register: virtual_media_status
+      until: virtual_media_status.json.Inserted | default(false) | bool
+      retries: 30
+      delay: 10
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display virtual media status
+      ansible.builtin.debug:
+        msg: "{{ item.item.name }}: ISO inserted={{ item.json.Inserted }}, Image={{ item.json.Image | default('none') }}"
+      loop: "{{ virtual_media_status.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    # Wait for DataVolumes to be ready before starting VMs
+    - name: Wait for DataVolumes to be ready
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: cdi.kubevirt.io/v1beta1
+        kind: DataVolume
+        name: "{{ item.name }}-rootdisk"
+        namespace: "{{ ocp_vm_namespace }}"
+      register: dv_status
+      until:
+        - dv_status.resources | length > 0
+        - dv_status.resources[0].status.phase is defined
+        - dv_status.resources[0].status.phase == 'Succeeded'
+      retries: 60
+      delay: 10
+      loop: "{{ ocp_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display DataVolume status
+      ansible.builtin.debug:
+        msg: "{{ item.item.name }}-rootdisk: {{ item.resources[0].status.phase | default('Unknown') }}"
+      loop: "{{ dv_status.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Get local agent ISO size
+      ansible.builtin.stat:
+        path: "{{ ocp_install_dir }}/agent.x86_64.iso"
+      register: agent_iso_stat
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Verify boot ISO downloads completed (repair truncated downloads)
+      # kubevirt-redfish downloads the agent ISO into the NFS-backed bootiso
+      # PVCs. A stalled download leaves a truncated disk.img and the VM fails
+      # to boot with no DHCP/guest-agent (seen in the lab). Poll the on-disk
+      # size until it matches the source ISO. If direct NFS host access is
+      # configured, repair an incomplete file by fetching the bastion HTTP URL.
+      delegate_to: "{{ nfs_maintenance_host | default('localhost', true) }}"
+      vars:
+        ansible_user: "{{ nfs_maintenance_user }}"
+        ansible_ssh_private_key_file: "{{ nfs_maintenance_ssh_private_key_file }}"
+        ansible_ssh_common_args: '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+      become: true
+      ansible.builtin.shell: |
+        set -o pipefail
+        expected={{ agent_iso_stat.stat.size | default(0) }}
+        dir=$(ls -td {{ nfs_export_dir }}/{{ ocp_vm_namespace }}/{{ item }}-bootiso-* 2>/dev/null | head -1)
+        if [ -z "$dir" ]; then
+          echo "{{ item }}: no bootiso directory found in {{ nfs_export_dir }}/{{ ocp_vm_namespace }}/"
+          exit 1
+        fi
+        deadline=$(( $(date +%s) + 600 ))
+        while :; do
+          actual=$(stat -c%s "$dir/disk.img" 2>/dev/null || echo 0)
+          if [ "$actual" -eq "$expected" ]; then
+            echo "{{ item }}: boot ISO complete ($actual bytes)"
+            exit 0
+          fi
+          if [ "$(date +%s)" -gt "$deadline" ]; then
+            break
+          fi
+          sleep 15
+        done
+        echo "{{ item }}: boot ISO download incomplete ($actual / $expected bytes), repairing from HTTP server copy"
+        curl -fL --retry 3 "{{ agent_iso_http_url }}" -o "$dir/disk.img"
+        actual=$(stat -c%s "$dir/disk.img" 2>/dev/null || echo 0)
+        if [ "$actual" -eq "$expected" ]; then
+          echo "{{ item }}: boot ISO repaired ($actual bytes)"
+          exit 0
+        fi
+        echo "{{ item }}: boot ISO repair FAILED ($actual / $expected bytes)"
+        exit 1
+      args:
+        executable: /bin/bash
+      register: bootiso_verify
+      changed_when: "'repaired' in bootiso_verify.stdout"
+      when: nfs_maintenance_host | default('') | length > 0
+      loop: "{{ ocp_masters | map(attribute='name') | list }}"
+      loop_control:
+        label: "{{ item }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    # see https://github.com/v1k0d3n/kubevirt-redfish/issues/27
+    # - name: Pause to avoid race condition with kubevirt-redfish side effects
+    #   ansible.builtin.pause:
+    #     minutes: 1
+    #   tags:
+    #     - never
+    #     - install
+    #     - boot
+
+    - name: Set single boot source override to CD-ROM for each master
+      ansible.builtin.uri:
+        url: "{{ redfish_base_url }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ item.name }}"
+        method: PATCH
+        user: "{{ redfish_user }}"
+        password: "{{ redfish_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        body_format: json
+        body:
+          Boot:
+            BootSourceOverrideTarget: "Cd"
+            BootSourceOverrideEnabled: "Once"
+        status_code: [200, 202, 204]
+      loop: "{{ ocp_masters }}"
+      register: set_boot_result
+      tags:
+        - never
+        - install
+        - boot
+
+    # Delete all running VMIs so they restart with the new boot order
+    # Running VMIs don't pick up changes to the VM spec
+    # This should not be necessary, but kubevirt-redfish starts the VMIs
+    # after the ISO gets inserted - https://github.com/v1k0d3n/kubevirt-redfish/issues/27
+    - name: Power off all VMs via Redfish to apply boot order changes
+      ansible.builtin.uri:
+        url: "{{ redfish_base_url }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ item.name }}/Actions/ComputerSystem.Reset"
+        method: POST
+        user: "{{ redfish_user }}"
+        password: "{{ redfish_password }}"
+        validate_certs: "{{ redfish_verify_ssl }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          ResetType: "ForceOff"
+        status_code: [200, 204, 400, 404]  # 400/404 = VM not running, which is fine
+      loop: "{{ ocp_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Wait for VMIs to be fully deleted
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: kubevirt.io/v1
+        kind: VirtualMachineInstance
+        name: "{{ item.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      register: vmi_deleted_check
+      until: vmi_deleted_check.resources | length == 0
+      retries: 60
+      delay: 5
+      loop: "{{ ocp_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Retrieve the VMs to check the boot order (cdrom, disk)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: kubevirt.io/v1
+        kind: VirtualMachine
+        name: "{{ item.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      register: vmi_boot_verify
+      loop: "{{ ocp_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display VM boot order
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.item.name }}:
+          cdrom bootOrder={{ (item.resources[0].spec.template.spec.domain.devices.disks
+          | selectattr('name', 'equalto', 'cdrom0') | first).bootOrder | default('not set') }},
+          rootdisk bootOrder={{ (item.resources[0].spec.template.spec.domain.devices.disks
+          | selectattr('name', 'equalto', 'rootdisk') | first).bootOrder | default('not set') }}
+      loop: "{{ vmi_boot_verify.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display boot status
+      ansible.builtin.debug:
+        msg: |
+          ============================================================
+          VMs BOOTING FROM AGENT ISO
+          ============================================================
+
+          All master VMs have been configured to boot from the agent ISO
+          when the disk is empty.
+
+          ISO URL: {{ agent_iso_url }}
+
+          VMs:
+          {% for master in ocp_masters %}
+            - {{ master.name }}
+          {% endfor %}
+
+          The installation will now proceed automatically.
+          Waiting for agent to initialize before reverting boot order...
+      tags:
+        - never
+        - install
+        - boot
+
+    # Start all VMs: set runStrategy to Always and power on via Redfish
+    - name: Power on all VMs via Redfish
+      ansible.builtin.uri:
+        url: "{{ redfish_base_url }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ item.name }}/Actions/ComputerSystem.Reset"
+        method: POST
+        user: "{{ redfish_user }}"
+        password: "{{ redfish_password }}"
+        validate_certs: "{{ redfish_verify_ssl }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          ResetType: "On"
+        status_code: [200, 202, 204]
+      loop: "{{ ocp_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Wait for VMIs to start with new boot order
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: kubevirt.io/v1
+        kind: VirtualMachineInstance
+        name: "{{ item.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      register: vmi_started_check
+      until:
+        - vmi_started_check.resources | length > 0
+        - vmi_started_check.resources[0].status.phase == 'Running'
+      retries: 60
+      delay: 10
+      loop: "{{ ocp_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    # =========================================================================
+    # Wait for all VMs to get their expected IPv4 addresses (indicates agent is running)
+    # =========================================================================
+
+    - name: Wait for all master VMs to get IPv4 addresses
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: kubevirt.io/v1
+        kind: VirtualMachineInstance
+        name: "{{ item.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      register: master_vmi_check
+      until:
+        - master_vmi_check.resources | length > 0
+        - master_vmi_check.resources[0].status.interfaces is defined
+        - master_vmi_check.resources[0].status.interfaces | length > 0
+        - (master_vmi_check.resources[0].status.interfaces[0].ipAddresses | default([]) | reject('search', ':') | list | length > 0) or
+          (master_vmi_check.resources[0].status.interfaces[0].ipAddress is defined and ':' not in master_vmi_check.resources[0].status.interfaces[0].ipAddress)
+      retries: 120
+      delay: 10
+      loop: "{{ ocp_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    # =========================================================================
+    # WAIT FOR ALL VMs TO GET IPv4
+    # The appearance of the IPv4 addresses indicates that the agent is running
+    # and that only happens once the VirtualMachine booted from the ISO properly.
+    # =========================================================================
+
+    - name: Display detected IPv4 addresses
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.item.name }}:
+          {{ (item.resources[0].status.interfaces[0].ipAddresses
+          | default([]) | reject('search', ':') | list | first)
+          | default(item.resources[0].status.interfaces[0].ipAddress) }}
+      loop: "{{ master_vmi_check.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Read VMs to check the boot order (should be disk first)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: kubevirt.io/v1
+        kind: VirtualMachine
+        name: "{{ item.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      register: vm_boot_verify
+      loop: "{{ ocp_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display VM boot order after booting
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.item.name }}:
+          cdrom bootOrder={{ (item.resources[0].spec.template.spec.domain.devices.disks
+          | selectattr('name', 'equalto', 'cdrom0') | first).bootOrder | default('not set') }},
+          rootdisk bootOrder={{ (item.resources[0].spec.template.spec.domain.devices.disks
+          | selectattr('name', 'equalto', 'rootdisk') | first).bootOrder | default('not set') }}
+      loop: "{{ vm_boot_verify.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      tags:
+        - never
+        - install
+        - boot
+
+    # - name: Eject Virtual Media (remove ISO) from each master
+    #   ansible.builtin.uri:
+    #     url: "{{ redfish_base_url }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ item.name }}/VirtualMedia/Cd/Actions/VirtualMedia.EjectMedia"
+    #     method: POST
+    #     user: "{{ redfish_user }}"
+    #     password: "{{ redfish_password }}"
+    #     force_basic_auth: true
+    #     validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+    #     body_format: json
+    #     body: {}
+    #     status_code: [200, 202, 204]
+    #   loop: "{{ ocp_masters }}"
+    #   register: eject_media_result
+    #   ignore_errors: true
+    #   tags:
+    #     - never
+    #     - install
+    #     - boot
+
+    # - name: Verify virtual media ejected
+    #   ansible.builtin.uri:
+    #     url: "{{ redfish_base_url }}/redfish/v1/Systems/{{ ocp_vm_namespace }}.{{ item.name }}/VirtualMedia/Cd"
+    #     method: GET
+    #     user: "{{ redfish_user }}"
+    #     password: "{{ redfish_password }}"
+    #     force_basic_auth: true
+    #     validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+    #     return_content: true
+    #   loop: "{{ ocp_masters }}"
+    #   register: media_status
+    #   tags:
+    #     - never
+    #     - install
+    #     - boot
+
+    # - name: Display virtual media status
+    #   ansible.builtin.debug:
+    #     msg: "{{ item.item.name }}: Inserted={{ item.json.Inserted | default(false) }}, Image={{ item.json.Image | default('none') }}"
+    #   loop: "{{ media_status.results }}"
+    #   loop_control:
+    #     label: "{{ item.item.name }}"
+    #   tags:
+    #     - never
+    #     - install
+    #     - boot
+
+    # =========================================================================
+    # UPDATE DNS WITH ALL MASTER IPs
+    # =========================================================================
+    - name: Build updated master hosts list with all IPs
+      ansible.builtin.set_fact:
+        ocp_master_hosts_updated: >-
+          {%- set hosts = [] -%}
+          {%- for result in master_vmi_check.results -%}
+            {%- set vm_name = result.item.name -%}
+            {%- set vm_ip = (
+              result.resources[0].status.interfaces[0].ipAddresses
+              | default([]) | reject('search', ':') | list | first
+            ) | default(result.resources[0].status.interfaces[0].ipAddress) -%}
+            {%- set vm_mac = result.resources[0].status.interfaces[0].mac | default('') -%}
+            {%- set is_rendez = result.item.is_rendezvous | default(false) -%}
+            {%- set _ = hosts.append({
+                'name': vm_name,
+                'role': 'master',
+                'is_rendezvous': is_rendez,
+                'ip_address': vm_ip,
+                'mac_address': vm_mac
+              }) -%}
+          {%- endfor -%}
+          {{ hosts }}
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Display updated master hosts with IPs
+      ansible.builtin.debug:
+        msg: |
+          Updated master hosts:
+          {% for host in ocp_master_hosts_updated %}
+            - {{ host.name }}: {{ host.ip_address }}{% if host.is_rendezvous %} [RENDEZVOUS]{% endif %}
+          {% endfor %}
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Report IT-managed DNS records remain in place
+      ansible.builtin.debug:
+        msg: >-
+          Leaving IT-managed API, ingress, and master records unchanged.
+          Confirmed values are api={{ ocp_api_vip }},
+          ingress={{ ocp_ingress_vip }}.
+      tags:
+        - never
+        - install
+        - boot
+
+    - name: Update saved master hosts file with complete IPs
+      ansible.builtin.copy:
+        content: |
+          ---
+          ocp_master_hosts:
+          {{ ocp_master_hosts_updated | to_nice_yaml | indent(2, first=true) }}
+        dest: "{{ ocp_agent_remote_dist_dir }}/ocp-master-hosts.yml"
+        mode: '0644'
+      tags:
+        - never
+        - install
+        - boot
+
+
+    # =========================================================================
+    # WAIT FOR INSTALLATION
+    # =========================================================================
+    - name: Wait for bootstrap to complete
+      ansible.builtin.command:
+        cmd: "{{ ocp_agent_remote_bin_dir }}/openshift-install agent wait-for bootstrap-complete --dir={{ ocp_install_dir }}"
+      environment: "{{ {'OPENSHIFT_INSTALL_EXPERIMENTAL_DISABLE_IMAGE_POLICY': 'true'} if (is_nightly_install | default(false) | bool) else {} }}"
+      register: bootstrap_result
+      changed_when: false
+      failed_when: false
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Capture target VM, storage, pod, and event state after bootstrap failure
+      ansible.builtin.shell:
+        cmd: |
+          set +e
+          echo '=== Target VM and storage resources ==='
+          {{ playbook_dir }}/dist/bin/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get vm,vmi,dv,pvc,pod -o wide
+          echo '=== Recent target namespace events ==='
+          {{ playbook_dir }}/dist/bin/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get events --sort-by=.lastTimestamp
+      register: bootstrap_cluster_diagnostics
+      changed_when: false
+      failed_when: false
+      when: bootstrap_result.rc != 0
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Capture kubevirt-redfish logs after bootstrap failure
+      ansible.builtin.command:
+        argv:
+          - "{{ playbook_dir }}/dist/bin/oc"
+          - "--kubeconfig={{ kubeconfig }}"
+          - "-n"
+          - "{{ redfish_namespace }}"
+          - logs
+          - deployment/kubevirt-redfish
+          - --all-containers
+          - --tail=200
+      register: bootstrap_redfish_diagnostics
+      changed_when: false
+      failed_when: false
+      when: bootstrap_result.rc != 0
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Display bootstrap failure diagnostics
+      ansible.builtin.debug:
+        msg: |
+          Installer stdout:
+          {{ bootstrap_result.stdout | default('') }}
+          Installer stderr:
+          {{ bootstrap_result.stderr | default('') }}
+          Hosting cluster state:
+          {{ bootstrap_cluster_diagnostics.stdout | default('Could not collect hosting-cluster state') }}
+          kubevirt-redfish logs:
+          {{ bootstrap_redfish_diagnostics.stdout | default('Could not collect kubevirt-redfish logs') }}
+      when: bootstrap_result.rc != 0
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Display bootstrap status
+      ansible.builtin.debug:
+        msg: "{{ bootstrap_result.stdout_lines | default(['Bootstrap phase completed']) }}"
+      when: bootstrap_result.rc == 0
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Fail if bootstrap did not complete
+      ansible.builtin.fail:
+        msg: |
+          Bootstrap failed!
+          Installer stdout:
+          {{ bootstrap_result.stdout | default('') }}
+          Installer stderr:
+          {{ bootstrap_result.stderr | default('') }}
+          Installer state/logs are under {{ ocp_install_dir }}.
+      when: bootstrap_result.rc != 0
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Wait for installation to complete
+      ansible.builtin.command:
+        cmd: "{{ ocp_agent_remote_bin_dir }}/openshift-install agent wait-for install-complete --dir={{ ocp_install_dir }}"
+      environment: "{{ {'OPENSHIFT_INSTALL_EXPERIMENTAL_DISABLE_IMAGE_POLICY': 'true'} if (is_nightly_install | default(false) | bool) else {} }}"
+      register: install_result
+      changed_when: false
+      failed_when: false
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Capture target VM, storage, pod, and event state after install failure
+      ansible.builtin.shell:
+        cmd: |
+          set +e
+          echo '=== Target VM and storage resources ==='
+          {{ playbook_dir }}/dist/bin/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get vm,vmi,dv,pvc,pod -o wide
+          echo '=== Recent target namespace events ==='
+          {{ playbook_dir }}/dist/bin/oc --kubeconfig={{ kubeconfig | quote }} -n {{ ocp_vm_namespace | quote }} get events --sort-by=.lastTimestamp
+      register: install_cluster_diagnostics
+      changed_when: false
+      failed_when: false
+      when: install_result.rc != 0
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Capture kubevirt-redfish logs after install failure
+      ansible.builtin.command:
+        argv:
+          - "{{ playbook_dir }}/dist/bin/oc"
+          - "--kubeconfig={{ kubeconfig }}"
+          - "-n"
+          - "{{ redfish_namespace }}"
+          - logs
+          - deployment/kubevirt-redfish
+          - --all-containers
+          - --tail=200
+      register: install_redfish_diagnostics
+      changed_when: false
+      failed_when: false
+      when: install_result.rc != 0
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Display installation failure diagnostics
+      ansible.builtin.debug:
+        msg: |
+          Installer stdout:
+          {{ install_result.stdout | default('') }}
+          Installer stderr:
+          {{ install_result.stderr | default('') }}
+          Hosting cluster state:
+          {{ install_cluster_diagnostics.stdout | default('Could not collect hosting-cluster state') }}
+          kubevirt-redfish logs:
+          {{ install_redfish_diagnostics.stdout | default('Could not collect kubevirt-redfish logs') }}
+      when: install_result.rc != 0
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Fail if installation did not complete
+      ansible.builtin.fail:
+        msg: >-
+          Agent-based installation failed (rc={{ install_result.rc }}).
+          Installer stdout: {{ install_result.stdout | default('') }}
+          Installer stderr: {{ install_result.stderr | default('') }}
+          See {{ ocp_install_dir }} for installer logs and the displayed hosting-cluster diagnostics.
+      when: install_result.rc != 0
+      tags:
+        - never
+        - install
+        - wait
+
+    - name: Display installation result
+      ansible.builtin.debug:
+        msg: "{{ install_result.stdout_lines }}"
+      tags:
+        - never
+        - install
+        - wait

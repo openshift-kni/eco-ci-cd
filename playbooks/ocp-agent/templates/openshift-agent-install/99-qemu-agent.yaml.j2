@@ -1,0 +1,89 @@
+# Rendered once per machine-config pool ({{ qemu_mc_role | default('master') }})
+# and injected into the agent installer's openshift/ manifests directory so it is
+# applied to the target cluster at install time. The worker copy is present from
+# install so that virtual workers joining later (playbook 06) pick it up from the
+# worker pool.
+#
+# This MachineConfig makes the VM readiness probe work WITHOUT relaxing SELinux.
+# The KubeVirt readiness probe runs inside the guest via the QEMU guest agent,
+# whose SELinux domain (virt_qemu_ga_t) can read files but cannot open any
+# socket (no TCP to the API, no crio unix socket, no dbus). So the probe cannot
+# query cluster health directly. Instead:
+#
+#   * ocp-node-health.timer periodically runs ocp-node-health.service, which
+#     runs /usr/local/bin/ocp-node-health.sh in the unconfined system
+#     (initrc_t) domain. That script CAN reach the API, so it checks OVS boot
+#     and node Ready, plus the local etcd and kube-apiserver static pods only
+#     where their manifests exist (masters). It writes "ready <epoch>" /
+#     "notready <epoch>" to the plain data file /run/ocp-node-health. The same
+#     script is correct on workers, which run neither etcd nor kube-apiserver.
+#   * /usr/local/bin/nodeReady.sh - the readiness probe target. It only READS
+#     /run/ocp-node-health (allowed for virt_qemu_ga_t) and reports ready when
+#     the status is "ready" and still fresh (<=60s, i.e. the writer is alive).
+#   * /etc/sysconfig/qemu-ga - qemu-guest-agent configuration allowing the
+#     guest-exec RPC used by the probe.
+#   * qemu-setsebool.service - sets virt_qemu_ga_read_nonsecurity_files=on so
+#     the guest agent may read /run/ocp-node-health.
+#
+# On masters, combined with the PodDisruptionBudget on the hosting cluster, this
+# stops a hosting-node drain from evicting the next control plane VM until the
+# previous one is healthy again, preserving etcd quorum.
+apiVersion: machineconfiguration.openshift.io/v1
+kind: MachineConfig
+metadata:
+  labels:
+    machineconfiguration.openshift.io/role: {{ qemu_mc_role | default('master') }}
+  name: 99-qemu-agent-{{ qemu_mc_role | default('master') }}
+spec:
+  config:
+    ignition:
+      version: 3.2.0
+    storage:
+      files:
+        - contents:
+            source: data:text/plain;charset=utf-8;base64,QkxBQ0tMSVNUX1JQQz1ndWVzdC1maWxlLW9wZW4sZ3Vlc3QtZmlsZS1jbG9zZSxndWVzdC1maWxlLXJlYWQsZ3Vlc3QtZmlsZS13cml0ZSxndWVzdC1maWxlLXNlZWssZ3Vlc3QtZmlsZS1mbHVzaApGU0ZSRUVaRV9IT09LX1BBVEhOQU1FPS9ldGMvcWVtdS1nYS9mc2ZyZWV6ZS1ob29rCg==
+          mode: 0644
+          overwrite: true
+          path: /etc/sysconfig/qemu-ga
+        - contents:
+            source: data:text/plain;charset=utf-8;base64,IyEvYmluL3NoCiMgUmVhZGluZXNzIHByb2JlIHRhcmdldCBydW4gYnkgdGhlIEt1YmVWaXJ0IHJlYWRpbmVzcyBwcm9iZSB2aWEgdGhlIFFFTVUgZ3Vlc3QKIyBhZ2VudCAoU0VMaW51eCBkb21haW4gdmlydF9xZW11X2dhX3QsIHdoaWNoIGNhbiByZWFkIGZpbGVzIGJ1dCBjYW5ub3Qgb3BlbgojIHNvY2tldHMpLiBJdCBvbmx5IFJFQURTIHRoZSBoZWFsdGggc3RhdHVzIGZpbGUgcHJvZHVjZWQgYnkKIyBvY3Atbm9kZS1oZWFsdGguc2VydmljZSBhbmQgbmV2ZXIgdG91Y2hlcyB0aGUgQVBJIGl0c2VsZi4gVGhlIG5vZGUgaXMgcmVwb3J0ZWQKIyByZWFkeSBvbmx5IHdoZW4gdGhlIHN0YXR1cyBpcyAicmVhZHkiIGFuZCBzdGlsbCBmcmVzaCAod3JpdGVyIGFsaXZlLCA8PTYwcykuCkY9L3J1bi9vY3Atbm9kZS1oZWFsdGgKcmVhZCBzdGF0dXMgdHMgXyA8ICIkRiIgMj4vZGV2L251bGwgfHwgZXhpdCAxClsgIiRzdGF0dXMiID0gcmVhZHkgXSB8fCBleGl0IDEKWyAkKCggJChkYXRlICslcykgLSAke3RzOi0wfSApKSAtbGUgNjAgXSB8fCBleGl0IDEKZXhpdCAwCg==
+          mode: 0755
+          overwrite: true
+          path: /usr/local/bin/nodeReady.sh
+        - contents:
+            source: data:text/plain;charset=utf-8;base64,IyEvYmluL3NoCiMgTm9kZSBoZWFsdGggY2hlY2tlciBpbnZva2VkIHBlcmlvZGljYWxseSBieSBvY3Atbm9kZS1oZWFsdGgudGltZXIuIEl0IHJ1bnMgaW4KIyB0aGUgdW5jb25maW5lZCBzeXN0ZW0gKGluaXRyY190KSBkb21haW4sIHNvIHVubGlrZSB0aGUgZ3Vlc3QtYWdlbnQgcHJvYmUgaXQKIyBjYW4gcmVhY2ggdGhlIEt1YmVybmV0ZXMgQVBJLiBJdCB3cml0ZXMgInJlYWR5IDxlcG9jaD4iIC8gIm5vdHJlYWR5IDxlcG9jaD4iCiMgdG8gYSBwbGFpbiBkYXRhIGZpbGUgdGhhdCB0aGUgcmVhZGluZXNzIHByb2JlIChub2RlUmVhZHkuc2gpIHJlYWRzLgojCiMgQmFzZWxpbmUgaGVhbHRoID0gT1ZTIGJvb3QgZG9uZSArIHRoaXMgbm9kZSByZXBvcnRzIFJlYWR5LiBDb250cm9sLXBsYW5lCiMgY29tcG9uZW50cyBhcmUgb25seSByZXF1aXJlZCB3aGVyZSB0aGV5IGFyZSBzdXBwb3NlZCB0byBydW46IHRoZSBsb2NhbCBldGNkCiMgYW5kIGt1YmUtYXBpc2VydmVyIHN0YXRpYyBwb2RzIGFyZSBjaGVja2VkIG9ubHkgd2hlbiB0aGVpciBtYW5pZmVzdHMgZXhpc3Qgb24KIyB0aGlzIG5vZGUgKGkuZS4gb24gbWFzdGVycykuIFRoZSBzYW1lIHNjcmlwdCB0aGVyZWZvcmUgd29ya3MgdW5jaGFuZ2VkIG9uCiMgdmlydHVhbCB3b3JrZXJzLCB3aGljaCBydW4gbmVpdGhlci4KRj0vcnVuL29jcC1ub2RlLWhlYWx0aApLQz0vdmFyL2xpYi9rdWJlbGV0L2t1YmVjb25maWcKSE49JChjYXQgL2V0Yy9ob3N0bmFtZSkKTk9XPSQoZGF0ZSArJXMpCnN0YXR1cz1ub3RyZWFkeQoKcG9kX3J1bm5pbmcoKSB7CiAgWyAiJChvYyBnZXQgcG9kIC0ta3ViZWNvbmZpZyAiJEtDIiAiJDEtJEhOIiAtbiAiJDIiIC1vIGpzb25wYXRoPSd7LnN0YXR1cy5waGFzZX0nIDI+L2Rldi9udWxsKSIgPSBSdW5uaW5nIF0KfQoKY2hlY2soKSB7CiAgWyAtZiAvcnVuL2NvbmZpZ3VyZS1vdnMtYm9vdC1kb25lIF0gfHwgcmV0dXJuIDEKICBpZiBbIC1mIC9ldGMva3ViZXJuZXRlcy9tYW5pZmVzdHMvZXRjZC1wb2QueWFtbCBdOyB0aGVuCiAgICBwb2RfcnVubmluZyBldGNkIG9wZW5zaGlmdC1ldGNkIHx8IHJldHVybiAxCiAgZmkKICBpZiBbIC1mIC9ldGMva3ViZXJuZXRlcy9tYW5pZmVzdHMva3ViZS1hcGlzZXJ2ZXItcG9kLnlhbWwgXTsgdGhlbgogICAgcG9kX3J1bm5pbmcga3ViZS1hcGlzZXJ2ZXIgb3BlbnNoaWZ0LWt1YmUtYXBpc2VydmVyIHx8IHJldHVybiAxCiAgZmkKICBvYyBnZXQgbm9kZXMgLS1rdWJlY29uZmlnICIkS0MiIHwgYXdrICcvUmVhZHkvICYmICEvTm90UmVhZHkvIHtwcmludCAkMX0nIHwgZ3JlcCAtcSAiJEhOIgp9CgpjaGVjayAmJiBzdGF0dXM9cmVhZHkKcHJpbnRmICclcyAlc1xuJyAiJHN0YXR1cyIgIiROT1ciID4gIiRGLnRtcCIgJiYgbXYgIiRGLnRtcCIgIiRGIgo=
+          mode: 0755
+          overwrite: true
+          path: /usr/local/bin/ocp-node-health.sh
+    systemd:
+      units:
+        - contents: |
+            [Unit]
+            Description=Set SELinux booleans for qemu-guest-agent
+            Before=kubelet.service
+            [Service]
+            Type=oneshot
+            ExecStart=/sbin/setsebool virt_qemu_ga_read_nonsecurity_files=on
+            RemainAfterExit=true
+            [Install]
+            WantedBy=multi-user.target graphical.target
+          enabled: true
+          name: qemu-setsebool.service
+        - contents: |
+            [Unit]
+            Description=Write OCP node health status for the VM readiness probe
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/bin/ocp-node-health.sh
+          name: ocp-node-health.service
+        - contents: |
+            [Unit]
+            Description=Periodically refresh OCP node health status
+            [Timer]
+            OnBootSec=30s
+            OnUnitActiveSec=10s
+            AccuracySec=1s
+            [Install]
+            WantedBy=timers.target
+          enabled: true
+          name: ocp-node-health.timer

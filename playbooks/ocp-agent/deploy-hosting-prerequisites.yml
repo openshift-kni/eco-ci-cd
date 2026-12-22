@@ -1,0 +1,5 @@
+---
+- name: Configure the optional NFS server and export
+  import_playbook: configure-nfs-server.yml
+- name: Reconcile hosting cluster prerequisites
+  import_playbook: reconcile-hosting-cluster.yml

@@ -1,0 +1,383 @@
+---
+# Run the existing CNF suites on an already-validated single-node SNO.
+# Separate MultiNetworkPolicy's persistent SR-IOV pods from subsequent DPDK
+# tests. Do not change the MNO runner, delete namespaces, or clear CNI caches.
+- name: Run SNO CNF suites with isolated MultiNetworkPolicy fixtures
+  vars:
+    sno_repo: "{{ cnf_test_dir }}/{{ cnftests_git_dest | default('cnf-features-deploy') }}"
+    sno_junit: "{{ cnf_test_dir }}/junit"
+    sno_report: "{{ cnf_test_dir }}/report"
+    sno_mnp_namespaces:
+      - sriov-conformance-testing-x
+      - sriov-conformance-testing-y
+      - sriov-conformance-testing-z
+    sno_mnp_selected: "{{ 'multinetworkpolicy' in features.split('|') }}"
+  environment:
+    K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
+    KUBECONFIG: "{{ kubeconfig }}"
+  block:
+    - name: Require a safe run directory and explicitly selected SR-IOV interfaces
+      ansible.builtin.assert:
+        that:
+          - cnf_sno_node_name | length > 0
+          - cnf_interfaces | length > 0
+          - cnf_test_dir is match('^/(?:[a-zA-Z0-9_.-]+/)+[1-9][0-9]*-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+        fail_msg: The isolated SNO runner requires validated single-node inputs from the shared preparer.
+
+    - name: Confirm that the upstream test runner is present
+      ansible.builtin.stat:
+        path: "{{ sno_repo }}/cnf-tests-run.sh"
+      register: sno_runner
+
+    - name: Refuse to run without the build-scoped runner
+      ansible.builtin.assert:
+        that:
+          - sno_runner.stat.isreg | default(false)
+          - sno_runner.stat.executable | default(false)
+
+    - name: Read existing namespaces before the upstream MNP fixture creates them
+      when: sno_mnp_selected | bool
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Namespace
+      register: sno_initial_namespaces
+
+    - name: Read pre-existing MultiNetworkPolicy fixture pods
+      no_log: true
+      when:
+        - sno_mnp_selected | bool
+        - item in sno_initial_namespaces.resources | map(attribute='metadata.name') | list
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: "{{ item }}"
+      loop: "{{ sno_mnp_namespaces }}"
+      register: sno_initial_pods
+
+
+    - name: Refuse to run with pre-existing fixture pods
+      when: sno_mnp_selected | bool
+      ansible.builtin.assert:
+        that:
+          - >-
+            sno_initial_pods.results | selectattr('resources', 'defined') |
+            map(attribute='resources') | map('length') | sum == 0
+        fail_msg: MultiNetworkPolicy fixture namespaces contain pre-existing pods; inspect ownership before running.
+
+    - name: Run the original validation and configuration suites once
+      no_log: true
+      when: sno_mnp_selected | bool
+      ansible.builtin.command: ./cnf-tests-run.sh
+      args:
+        chdir: "{{ sno_repo }}"
+      environment:
+        TEST_SUITES: validationsuite configsuite
+        CNF_TEST_MCP_NAME: master
+        CNF_TEST_SRIOV_INTERFACES: "{{ cnf_interfaces }}"
+      register: sno_baseline_result
+      changed_when: true
+      failed_when: false
+
+    - name: Require the baseline test suites to pass before mutating SR-IOV policies
+      when: sno_mnp_selected | bool
+      ansible.builtin.assert:
+        that:
+          - sno_baseline_result.rc == 0
+        fail_msg: >-
+          SNO validation or configuration failed; inspect this build's junit_validation.xml
+          and junit_setup.xml before running the network integration suites.
+
+    - name: Run existing MultiNetworkPolicy integration specs first
+      when: sno_mnp_selected | bool
+      block:
+        - name: Run the upstream MultiNetworkPolicy specs with their original skip filters
+          no_log: true
+          ansible.builtin.shell: |
+            set -euo pipefail
+            source <(sed -n '/^export /p' ./cnf-tests-run.sh)
+            skip_args=()
+            if [[ -n "${SNO_ORIGINAL_SKIP}" ]]; then
+                skip_args=(--skip="${SNO_ORIGINAL_SKIP}")
+            fi
+            ginkgo -tags=validationtests,e2etests "${skip_args[@]}" \
+                --focus='[[]multinetworkpolicy[]]' $GINKGO_PARAMS \
+                --junit-report=sno-multinetworkpolicy.xml --output-dir="$SNO_REPORT" \
+                cnf-tests/testsuites/e2esuite -- -report="$TESTS_REPORTS_PATH"
+          args:
+            executable: /bin/bash
+            chdir: "{{ sno_repo }}"
+          environment:
+            SNO_ORIGINAL_SKIP: "{{ cnf_tests_skip | default('') }}"
+            SNO_REPORT: "{{ sno_report }}"
+            CNF_TEST_MCP_NAME: master
+            CNF_TEST_SRIOV_INTERFACES: "{{ cnf_interfaces }}"
+          register: sno_mnp_result
+          changed_when: true
+          failed_when: false
+      always:
+        - name: Read fixture namespaces after the MNP suite
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Namespace
+          register: sno_fixture_namespaces
+
+        - name: Read fixture pods created by this run
+          no_log: true
+          when: item in sno_fixture_namespaces.resources | map(attribute='metadata.name') | list
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Pod
+            namespace: "{{ item }}"
+          loop: "{{ sno_mnp_namespaces }}"
+          register: sno_fixture_pods
+
+        - name: Reject unrelated pods before cleaning up test fixtures
+          ansible.builtin.assert:
+            that:
+              - >-
+                sno_fixture_pods.results | selectattr('resources', 'defined') |
+                map(attribute='resources') | flatten |
+                rejectattr('metadata.name', 'match', '^testpod-[abc]-[a-z0-9]+$') | list | length == 0
+            fail_msg: Unexpected pods in MNP fixture namespaces; refusing to delete any pods.
+
+        - name: Verify each fixture belongs to the upstream MNP test network
+          no_log: true
+          ansible.builtin.assert:
+            that:
+              - item.metadata.namespace in sno_mnp_namespaces
+              - >-
+                item.metadata.annotations.get('k8s.v1.cni.cncf.io/networks', '') ==
+                'default/test-multi-networkpolicy-sriov-network'
+            fail_msg: Unexpected pod attachment in an MNP fixture namespace; refusing deletion.
+          loop: "{{ sno_fixture_pods.results | selectattr('resources', 'defined') | map(attribute='resources') | flatten | list }}"
+          loop_control:
+            label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"
+
+        - name: Delete only the fixtures from this run and wait for pod termination
+          no_log: true
+          kubernetes.core.k8s:
+            api_version: v1
+            kind: Pod
+            namespace: "{{ item.metadata.namespace }}"
+            name: "{{ item.metadata.name }}"
+            state: absent
+            wait: true
+            wait_timeout: 180
+          loop: "{{ sno_fixture_pods.results | selectattr('resources', 'defined') | map(attribute='resources') | flatten | list }}"
+          loop_control:
+            label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"
+
+        - name: Wait for all three fixture namespaces to have no pods
+          no_log: true
+          when: item in sno_fixture_namespaces.resources | map(attribute='metadata.name') | list
+          kubernetes.core.k8s_info:
+            api_version: v1
+            kind: Pod
+            namespace: "{{ item }}"
+          register: sno_remaining_fixture_pods
+          until: sno_remaining_fixture_pods.resources | length == 0
+          retries: 36
+          delay: 5
+          loop: "{{ sno_mnp_namespaces }}"
+
+    - name: Require the MultiNetworkPolicy phase to produce a JUnit report
+      when: sno_mnp_selected | bool
+      ansible.builtin.stat:
+        path: "{{ sno_report }}/sno-multinetworkpolicy.xml"
+      register: sno_mnp_junit
+
+    - name: Refuse to proceed when the MultiNetworkPolicy report is absent
+      when: sno_mnp_selected | bool
+      ansible.builtin.assert:
+        that: sno_mnp_junit.stat.size | default(0) | int > 0
+
+    - name: Find the SNO machine-config-daemon host-access pod
+      no_log: true
+      when: sno_mnp_selected | bool
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: openshift-machine-config-operator
+        label_selectors:
+          - k8s-app=machine-config-daemon
+      register: sno_mcd_pods
+
+    - name: Require the single SNO node's machine-config-daemon
+      when: sno_mnp_selected | bool
+      ansible.builtin.assert:
+        that:
+          - sno_mcd_pods.resources | length == 1
+          - sno_mcd_pods.resources[0].spec.nodeName == cnf_sno_node_name
+          - sno_mcd_pods.resources[0].status.phase == 'Running'
+
+    - name: Wait for CRI-O to release the MultiNetworkPolicy pod sandboxes
+      when: sno_mnp_selected | bool
+      ansible.builtin.shell: |
+        set -euo pipefail
+        oc exec -n openshift-machine-config-operator "{{ sno_mcd_pods.resources[0].metadata.name }}" \
+            -c machine-config-daemon -- chroot /rootfs crictl pods -o json |
+        python3 -c '
+        import json, sys
+        namespaces = {"sriov-conformance-testing-x", "sriov-conformance-testing-y", "sriov-conformance-testing-z"}
+        pods = [p for p in json.load(sys.stdin).get("items", []) if p.get("metadata", {}).get("namespace") in namespaces]
+        if pods:
+            for pod in pods:
+                m = pod.get("metadata", {})
+                print("Still allocated: %s/%s sandbox=%s state=%s" %
+                      (m.get("namespace"), m.get("name"), pod.get("id"), pod.get("state")))
+            sys.exit(1)
+        print("No MultiNetworkPolicy fixture sandboxes remain")'
+      args:
+        executable: /bin/bash
+      register: sno_sandbox_release
+      until: sno_sandbox_release.rc == 0
+      retries: 120
+      delay: 5
+      changed_when: false
+
+    - name: Confirm no live SR-IOV PCI reservation remains before DPDK reuse
+      when: sno_mnp_selected | bool
+      ansible.builtin.shell: |
+        set -euo pipefail
+        oc exec -n openshift-machine-config-operator "{{ sno_mcd_pods.resources[0].metadata.name }}" \
+            -c machine-config-daemon -- chroot /rootfs sh -c '
+            for entry in /var/lib/cni/sriov/pci/*; do
+                [ -f "$entry" ] || continue
+                netns=$(cat "$entry")
+                if [ -e "$netns" ]; then
+                    echo "ACTIVE PCI reservation: $entry netns=$netns"
+                else
+                    echo "stale PCI reservation (CNI will release on reuse): $entry"
+                fi
+            done' | tee /dev/stderr | (! grep -q '^ACTIVE PCI reservation:')
+      args:
+        executable: /bin/bash
+      register: sno_vf_release
+      until: sno_vf_release.rc == 0
+      retries: 36
+      delay: 5
+      changed_when: false
+
+    - name: Wait for the service-ca deployment before running SR-IOV tests
+      when: "'sriov' in features.split('|')"
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        namespace: openshift-service-ca
+        name: service-ca
+      register: sno_service_ca_deployment
+      until: >-
+        sno_service_ca_deployment.resources | length == 1 and
+        sno_service_ca_deployment.resources[0].status.observedGeneration | default(0) | int >=
+        sno_service_ca_deployment.resources[0].metadata.generation | int and
+        sno_service_ca_deployment.resources[0].status.availableReplicas | default(0) | int > 0
+      retries: 60
+      delay: 5
+
+    - name: Read the service-ca leader lease before checking renewal
+      when: "'sriov' in features.split('|')"
+      kubernetes.core.k8s_info:
+        api_version: coordination.k8s.io/v1
+        kind: Lease
+        namespace: openshift-service-ca
+        name: service-ca-controller-lock
+      register: sno_service_ca_initial_lease
+
+    - name: Wait for the service-ca leader to renew its lease
+      when: "'sriov' in features.split('|')"
+      kubernetes.core.k8s_info:
+        api_version: coordination.k8s.io/v1
+        kind: Lease
+        namespace: openshift-service-ca
+        name: service-ca-controller-lock
+      register: sno_service_ca_lease
+      until: >-
+        sno_service_ca_lease.resources | length == 1 and
+        sno_service_ca_lease.resources[0].spec.holderIdentity | default('') | length > 0 and
+        sno_service_ca_lease.resources[0].spec.renewTime | default('') | length > 0 and
+        sno_service_ca_lease.resources[0].spec.renewTime !=
+        (sno_service_ca_initial_lease.resources[0].spec.renewTime | default('')
+         if sno_service_ca_initial_lease.resources | length > 0 else '')
+      retries: 60
+      delay: 5
+
+    - name: Run all remaining original suites with MNP specs excluded
+      no_log: true
+      when: sno_mnp_selected | bool
+      ansible.builtin.shell: |
+        set -euo pipefail
+        source <(sed -n '/^export /p' ./cnf-tests-run.sh)
+        export SKIP_TESTS="${SKIP_TESTS:+${SKIP_TESTS}|}[[]multinetworkpolicy[]]"
+        export TEST_SUITES=cnftests
+        make functests
+      args:
+        executable: /bin/bash
+        chdir: "{{ sno_repo }}"
+      environment:
+        CNF_TEST_MCP_NAME: master
+        CNF_TEST_SRIOV_INTERFACES: "{{ cnf_interfaces }}"
+      register: sno_remaining_result
+      changed_when: true
+      failed_when: false
+
+    - name: Preserve the remaining integration JUnit before combining suites
+      no_log: true
+      when: sno_mnp_selected | bool
+      ansible.builtin.copy:
+        src: "{{ sno_junit }}/junit_cnftests.xml"
+        dest: "{{ sno_report }}/sno-remaining.xml"
+        remote_src: true
+        mode: '0644'
+
+    - name: Install the build-scoped report merger on the bastion
+      when: sno_mnp_selected | bool
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../scripts/cnf/merge_sno_cnf_junit.py"
+        dest: "{{ cnf_test_dir }}/merge_sno_cnf_junit.py"
+        mode: '0700'
+
+    - name: Merge the two integration phases without double-counting skipped specs
+      when: sno_mnp_selected | bool
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ cnf_test_dir }}/merge_sno_cnf_junit.py"
+          - --feature
+          - "{{ sno_report }}/sno-multinetworkpolicy.xml"
+          - --remaining
+          - "{{ sno_report }}/sno-remaining.xml"
+          - --output
+          - "{{ sno_junit }}/junit_cnftests.xml"
+      changed_when: true
+
+    - name: Refresh the HTML summary from the merged JUnit result
+      when: sno_mnp_selected | bool
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cnf-tests/bin/j2html < "{{ sno_junit }}/junit_cnftests.xml" > "{{ sno_junit }}/cnftests.html"
+        cp -- "{{ sno_junit }}/cnftests.html" "{{ sno_junit }}/test-summary.html"
+      args:
+        executable: /bin/bash
+        chdir: "{{ sno_repo }}"
+      changed_when: true
+
+    - name: Fail the build if either original test phase failed
+      when: sno_mnp_selected | bool
+      ansible.builtin.assert:
+        that:
+          - sno_mnp_result.rc == 0
+          - sno_remaining_result.rc == 0
+        fail_msg: >-
+          One or more CNF phases failed. Merged JUnit is retained in junit_cnftests.xml;
+          phase reports and failure diagnostics are retained in the build-scoped work directory.
+
+    - name: Run the original CNF test script when MultiNetworkPolicy is not selected
+      no_log: true
+      when: not sno_mnp_selected | bool
+      ansible.builtin.command: ./cnf-tests-run.sh
+      args:
+        chdir: "{{ sno_repo }}"
+      environment:
+        CNF_TEST_MCP_NAME: master
+        CNF_TEST_SRIOV_INTERFACES: "{{ cnf_interfaces }}"
+      changed_when: true

@@ -237,14 +237,18 @@ class UploadReportPlaybookContractTest(unittest.TestCase):
             PLAYBOOK.read_text(encoding="utf-8"),
         )
 
-    def test_default_image_is_digest_pinned_and_remains_configurable(self):
+    def test_default_image_uses_v01_tag_and_remains_configurable(self):
         text = PLAYBOOK.read_text(encoding="utf-8")
-        self.assertRegex(
+        self.assertIn(
+            "report_portal_uploader_image: "
+            "quay.io/telcov10n-ci/report-portal-uploader\n",
             text,
-            r"report_portal_uploader_image: quay\.io/telcov10n-ci/"
+        )
+        self.assertNotRegex(
+            text,
             r"report-portal-uploader@sha256:[0-9a-f]{64}",
         )
-        self.assertIn("report_portal_uploader_tag:", text)
+        self.assertRegex(text, r'report_portal_uploader_tag: "v0\.1"')
         self.assertIn("report_portal_uploader_reference:", text)
 
     def test_release_callers_and_credential_prerequisite_are_documented(self):

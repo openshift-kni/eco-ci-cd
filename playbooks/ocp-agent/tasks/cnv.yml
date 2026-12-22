@@ -1,0 +1,298 @@
+- name: Read existing CNV nightly CatalogSource
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: CatalogSource
+    name: "{{ cnv_catalog_name }}"
+    namespace: openshift-marketplace
+  register: existing_cnv_catalog
+  when:
+    - cnv_catalog_mode == 'nightly'
+    - hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, catalog]
+
+- name: Refuse to change an existing CNV nightly CatalogSource implicitly
+  ansible.builtin.assert:
+    that:
+      - existing_cnv_catalog.resources[0].spec.image == cnv_nightly_catalog_image ~ ':' ~ cnv_version
+    fail_msg: >-
+      CatalogSource {{ cnv_catalog_name }} already points at
+      {{ existing_cnv_catalog.resources[0].spec.image }}. Changing its
+      version is an explicit CNV upgrade operation.
+  when:
+    - cnv_catalog_mode == 'nightly'
+    - hosting_prerequisite_mode != 'adopt-existing'
+    - existing_cnv_catalog.resources | length > 0
+  tags: [cnv, catalog]
+
+- name: Create CNV nightly CatalogSource when missing
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: CatalogSource
+      metadata:
+        name: "{{ cnv_catalog_name }}"
+        namespace: openshift-marketplace
+      spec:
+        sourceType: grpc
+        image: "{{ cnv_nightly_catalog_image }}:{{ cnv_version }}"
+        displayName: OpenShift Virtualization Nightly Index
+        publisher: Red Hat
+        updateStrategy:
+          registryPoll:
+            interval: "{{ cnv_catalog_poll_interval }}"
+  when:
+    - cnv_catalog_mode == 'nightly'
+    - hosting_prerequisite_mode != 'adopt-existing'
+    - existing_cnv_catalog.resources | length == 0
+  tags: [cnv, catalog]
+
+- name: Wait for the selected CNV CatalogSource to become ready
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: CatalogSource
+    name: "{{ cnv_catalog_name if cnv_catalog_mode == 'nightly' else 'redhat-operators' }}"
+    namespace: openshift-marketplace
+  register: cnv_catalog
+  until: >-
+    cnv_catalog.resources | length > 0 and
+    (cnv_catalog.resources[0].status.connectionState.lastObservedState | default('READY')) == 'READY'
+  retries: 60
+  delay: 10
+  when: hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, catalog]
+
+- name: Create CNV namespace
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ cnv_namespace }}"
+  when: hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, operator]
+
+- name: Create CNV OperatorGroup
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1
+      kind: OperatorGroup
+      metadata:
+        name: "{{ cnv_operator_group_name }}"
+        namespace: "{{ cnv_namespace }}"
+      spec:
+        targetNamespaces: ["{{ cnv_namespace }}"]
+  when: hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, operator]
+
+- name: Read the selected CNV package manifest
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: packages.operators.coreos.com/v1
+    kind: PackageManifest
+    namespace: "{{ cnv_package_manifest_namespace | default(cnv_namespace) }}"
+    label_selectors:
+      - "catalog={{ cnv_catalog_name if cnv_catalog_mode == 'nightly' else 'redhat-operators' }}"
+  register: cnv_package_manifest
+  until: >-
+    cnv_package_manifest.resources | selectattr('status.packageName', 'defined')
+      | selectattr('status.packageName', 'equalto', cnv_package_name) | list | length > 0
+  retries: 60
+  delay: 10
+  when: hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, operator]
+
+- name: Select current CSV for the desired CNV channel
+  ansible.builtin.set_fact:
+    cnv_starting_csv: >-
+      {{ ((cnv_package_manifest.resources
+          | selectattr('status.packageName', 'defined')
+          | selectattr('status.packageName', 'equalto', cnv_package_name)
+          | list | first).status.channels
+          | selectattr('name', 'equalto', ('nightly-' ~ cnv_version if cnv_catalog_mode == 'nightly' else 'stable'))
+          | map(attribute='currentCSV') | list | first) | default('') }}
+    cnv_desired_channel: "{{ 'nightly-' ~ cnv_version if cnv_catalog_mode == 'nightly' else 'stable' }}"
+  when: hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, operator]
+
+- name: Require package channel and current CSV
+  ansible.builtin.assert:
+    that:
+      - cnv_starting_csv | length > 0
+    fail_msg: >-
+      No matching PackageManifest for {{ cnv_package_name }} from catalog
+      {{ cnv_catalog_name if cnv_catalog_mode == 'nightly' else 'redhat-operators' }}
+      has a current CSV for channel
+      {{ cnv_desired_channel }}. Check CatalogSource readiness and the
+      selected CNV version.
+  when: hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, operator]
+
+- name: Read existing CNV Subscription
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: Subscription
+    name: "{{ cnv_subscription_name }}"
+    namespace: "{{ cnv_namespace }}"
+  register: existing_cnv_subscription
+  tags: [cnv, operator]
+
+- name: Require existing CNV Subscription in adopt mode
+  ansible.builtin.assert:
+    that: existing_cnv_subscription.resources | length > 0
+    fail_msg: >-
+      No {{ cnv_subscription_name }} Subscription exists. In
+      adopt-existing mode, install CNV first or explicitly select
+      hosting_prerequisite_mode=install-missing.
+  when: hosting_prerequisite_mode == 'adopt-existing'
+  tags: [cnv]
+
+- name: Guard against an implicit CNV channel change
+  ansible.builtin.assert:
+    that:
+      - existing_cnv_subscription.resources[0].spec.source == (cnv_catalog_name if cnv_catalog_mode == 'nightly' else 'redhat-operators')
+      - existing_cnv_subscription.resources[0].spec.channel == cnv_desired_channel
+    fail_msg: >-
+      The existing CNV Subscription uses a different source or channel.
+      This workflow will not change release tracks implicitly. Review the
+      explicit CNV upgrade workflow before switching it.
+  when:
+    - existing_cnv_subscription.resources | length > 0
+    - hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, operator]
+
+- name: Create CNV Subscription when missing
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: "{{ cnv_subscription_name }}"
+        namespace: "{{ cnv_namespace }}"
+      spec:
+        channel: "{{ cnv_desired_channel }}"
+        installPlanApproval: "{{ cnv_install_plan_approval }}"
+        name: "{{ cnv_package_name }}"
+        source: "{{ cnv_catalog_name if cnv_catalog_mode == 'nightly' else 'redhat-operators' }}"
+        sourceNamespace: openshift-marketplace
+        startingCSV: "{{ cnv_starting_csv }}"
+  when:
+    - existing_cnv_subscription.resources | length == 0
+    - hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, operator]
+
+- name: Read installed CNV Subscription
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: Subscription
+    name: "{{ cnv_subscription_name }}"
+    namespace: "{{ cnv_namespace }}"
+  register: cnv_subscription
+  tags: [cnv, operator, verify]
+
+- name: Wait for CNV Subscription to report installedCSV
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: Subscription
+    name: "{{ cnv_subscription_name }}"
+    namespace: "{{ cnv_namespace }}"
+  register: cnv_subscription
+  until: >-
+    cnv_subscription.resources | length > 0 and
+    cnv_subscription.resources[0].status.installedCSV | default('') | length > 0
+  retries: 120
+  delay: 10
+  tags: [cnv, operator]
+
+- name: Record active CNV release track
+  ansible.builtin.set_fact:
+    cnv_active_source: "{{ cnv_subscription.resources[0].spec.source }}"
+    cnv_active_channel: "{{ cnv_subscription.resources[0].spec.channel }}"
+  tags: [cnv, verify]
+
+- name: Verify adopted CNV release track matches the selected profile
+  ansible.builtin.assert:
+    that:
+      - cnv_active_source == (cnv_catalog_name if cnv_catalog_mode == 'nightly' else 'redhat-operators')
+      - cnv_active_channel == ('nightly-' ~ cnv_version if cnv_catalog_mode == 'nightly' else 'stable')
+    fail_msg: >-
+      The installed CNV Subscription uses {{ cnv_active_source }}/{{ cnv_active_channel }}
+      but this profile selects {{ cnv_catalog_name if cnv_catalog_mode == 'nightly' else 'redhat-operators' }}/
+      {{ 'nightly-' ~ cnv_version if cnv_catalog_mode == 'nightly' else 'stable' }}.
+      This prerequisite workflow does not change release tracks. Run
+      upgrade-cnv-release-track.yml explicitly, then rerun with the matching
+      cnv_catalog_mode.
+  when: hosting_prerequisite_mode == 'adopt-existing'
+  tags: [cnv, verify]
+
+- name: Wait for the installed CNV CSV to succeed
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    name: "{{ cnv_subscription.resources[0].status.installedCSV | default(cnv_starting_csv | default('')) }}"
+    namespace: "{{ cnv_namespace }}"
+  register: cnv_csv
+  until: >-
+    cnv_csv.resources | length > 0 and
+    cnv_csv.resources[0].status.phase | default('') == 'Succeeded'
+  retries: 120
+  delay: 10
+  when: cnv_subscription.resources | length > 0
+  tags: [cnv, operator]
+
+- name: Create HyperConverged resource
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: hco.kubevirt.io/v1beta1
+      kind: HyperConverged
+      metadata:
+        name: "{{ cnv_hyperconverged_name }}"
+        namespace: "{{ cnv_namespace }}"
+      spec: {}
+  when: hosting_prerequisite_mode != 'adopt-existing'
+  tags: [cnv, hyperconverged]
+
+- name: Wait for HyperConverged Available condition
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: hco.kubevirt.io/v1beta1
+    kind: HyperConverged
+    name: "{{ cnv_hyperconverged_name }}"
+    namespace: "{{ cnv_namespace }}"
+  register: hyperconverged_status
+  until: >-
+    hyperconverged_status.resources | length > 0 and
+    (hyperconverged_status.resources[0].status.conditions | default([])
+      | selectattr('type', 'equalto', 'Available')
+      | selectattr('status', 'equalto', 'True') | list | length > 0)
+  retries: 180
+  delay: 10
+  tags: [cnv, hyperconverged, verify]

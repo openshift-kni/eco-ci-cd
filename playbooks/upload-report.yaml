@@ -57,9 +57,9 @@
 # report_portal_url                     Report Portal base URL. Defaults to the bastion group variable.
 # report_portal_key                     Report Portal API token. Defaults to the bastion group variable.
 # report_portal_project                 Report Portal project. Default: ecosystem-qe
-# report_portal_uploader_image          report-portal-uploader image reference. Default is the digest-pinned
+# report_portal_uploader_image          report-portal-uploader image reference. Default is the
 #                                       quay.io/telcov10n-ci/report-portal-uploader image below.
-# report_portal_uploader_tag            Optional tag appended when the image reference is not digest-pinned.
+# report_portal_uploader_tag            Tag appended to the image reference. Default: v0.1
 # reporter_template_name                Template/launch description for the report. Example: "Cluster ipv6 report"
 # reporter_launch_name                  Report Portal launch name. Defaults to reporter_template_name without a trailing -X.Y.
 # reports_portal_attributes             Semicolon separated key:value pairs added as launch attributes.
@@ -75,8 +75,8 @@
   gather_facts: false
   force_handlers: true
   vars:
-    report_portal_uploader_image: quay.io/telcov10n-ci/report-portal-uploader@sha256:b0df397be511f7c975c9a8ab955d0bd93dab5bf1992a938786fa372e54ac1bb4
-    report_portal_uploader_tag: ""
+    report_portal_uploader_image: quay.io/telcov10n-ci/report-portal-uploader
+    report_portal_uploader_tag: "v0.1"
     report_portal_uploader_reference: >-
       {{ report_portal_uploader_image
          ~ (':' ~ report_portal_uploader_tag

@@ -118,7 +118,7 @@
     msg:
       - "Hosting OCP: {{ hosting_ocp_version }}"
       - "CNV requested mode/minor: {{ cnv_catalog_mode }}/{{ cnv_version }}"
-      - "CNV active source/channel: {{ cnv_active_source }}/{{ cnv_active_channel }}"
+      - "CNV active source/channel: {{ redfish_cnv_subscription.resources[0].spec.source }}/{{ redfish_cnv_subscription.resources[0].spec.channel }}"
       - "CNV CSV: {{ redfish_cnv_subscription.resources[0].status.installedCSV }}"
       - "Redfish image: {{ kubevirt_redfish_image }}"
       - "VM StorageClass: {{ vm_storage_class }}"

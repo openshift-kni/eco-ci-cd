@@ -1,0 +1,181 @@
+- name: Check whether the LVMS custom resource definition is installed
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: lvmclusters.lvm.topolvm.io
+  register: lvms_crd
+  tags: [lvms, verify]
+
+- name: Read existing LVMS cluster when its CRD is installed
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: lvm.topolvm.io/v1alpha1
+    kind: LVMCluster
+    name: "{{ lvms_cluster_name }}"
+    namespace: "{{ lvms_namespace }}"
+  register: existing_lvmcluster
+  when: lvms_crd.resources | length > 0
+  tags: [lvms, verify]
+
+- name: Record that no LVMS cluster exists yet
+  ansible.builtin.set_fact:
+    existing_lvmcluster: { resources: [] }
+  when: lvms_crd.resources | length == 0
+  tags: [lvms, verify]
+
+- name: Require existing LVMS in adopt mode
+  ansible.builtin.assert:
+    that: existing_lvmcluster.resources | length > 0
+    fail_msg: >-
+      No {{ lvms_cluster_name }} LVMCluster exists. This profile defaults
+      to adopt-existing mode. Review available disks and explicitly select
+      hosting_prerequisite_mode=install-missing with lvms_device_paths set
+      before creating an LVMCluster.
+  when: hosting_prerequisite_mode == 'adopt-existing'
+  tags: [lvms]
+
+- name: Require explicit LVMS device paths for fresh provisioning
+  ansible.builtin.assert:
+    that: lvms_device_paths | length > 0
+    fail_msg: >-
+      Fresh LVMS provisioning requires explicit lvms_device_paths. This
+      prevents the operator from discovering and consuming an unintended disk.
+  when:
+    - hosting_prerequisite_mode == 'install-missing'
+    - existing_lvmcluster.resources | length == 0
+  tags: [lvms]
+
+- name: Require explicit approval before initializing LVMS devices
+  ansible.builtin.assert:
+    that: lvms_allow_device_initialization | bool
+    fail_msg: >-
+      Set lvms_allow_device_initialization=true only after confirming the
+      selected device paths contain no data that must be preserved.
+  when:
+    - hosting_prerequisite_mode == 'install-missing'
+    - existing_lvmcluster.resources | length == 0
+  tags: [lvms]
+
+- name: Create LVMS namespace
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ lvms_namespace }}"
+        labels:
+          pod-security.kubernetes.io/enforce: privileged
+          pod-security.kubernetes.io/audit: privileged
+          pod-security.kubernetes.io/warn: privileged
+  when:
+    - hosting_prerequisite_mode == 'install-missing'
+    - existing_lvmcluster.resources | length == 0
+  tags: [lvms]
+
+- name: Create LVMS OperatorGroup
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1
+      kind: OperatorGroup
+      metadata:
+        name: "{{ lvms_operator_group_name }}"
+        namespace: "{{ lvms_namespace }}"
+      spec:
+        targetNamespaces: ["{{ lvms_namespace }}"]
+  when:
+    - hosting_prerequisite_mode == 'install-missing'
+    - existing_lvmcluster.resources | length == 0
+  tags: [lvms]
+
+- name: Subscribe to LVMS operator
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: "{{ lvms_subscription_name }}"
+        namespace: "{{ lvms_namespace }}"
+      spec:
+        channel: "{{ lvms_operator_channel }}"
+        installPlanApproval: Automatic
+        name: "{{ lvms_package_name }}"
+        source: redhat-operators
+        sourceNamespace: openshift-marketplace
+  when:
+    - hosting_prerequisite_mode == 'install-missing'
+    - existing_lvmcluster.resources | length == 0
+  tags: [lvms]
+
+- name: Wait for LVMS CSV to succeed
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    namespace: "{{ lvms_namespace }}"
+    label_selectors:
+      - "operators.coreos.com/{{ lvms_package_name }}.{{ lvms_namespace }}="
+  register: lvms_csvs
+  until: >-
+    lvms_csvs.resources | length > 0 and
+    (lvms_csvs.resources | selectattr('status.phase', 'defined')
+      | selectattr('status.phase', 'equalto', 'Succeeded') | list | length > 0)
+  retries: 90
+  delay: 10
+  when:
+    - hosting_prerequisite_mode == 'install-missing'
+    - existing_lvmcluster.resources | length == 0
+  tags: [lvms]
+
+- name: Create LVMCluster with explicitly selected devices
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    state: present
+    definition:
+      apiVersion: lvm.topolvm.io/v1alpha1
+      kind: LVMCluster
+      metadata:
+        name: "{{ lvms_cluster_name }}"
+        namespace: "{{ lvms_namespace }}"
+      spec:
+        storage:
+          deviceClasses:
+            - name: vg1
+              default: true
+              fstype: xfs
+              deviceSelector:
+                paths: "{{ lvms_device_paths }}"
+              thinPoolConfig:
+                name: thin-pool-1
+                sizePercent: 90
+                overprovisionRatio: 10
+  when:
+    - hosting_prerequisite_mode == 'install-missing'
+    - existing_lvmcluster.resources | length == 0
+  tags: [lvms]
+
+- name: Wait for LVMS StorageClass
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    validate_certs: "{{ validate_certs }}"
+    api_version: storage.k8s.io/v1
+    kind: StorageClass
+    name: "{{ vm_storage_class }}"
+  register: lvms_storage_class_info
+  until: lvms_storage_class_info.resources | length > 0
+  retries: 60
+  delay: 10
+  tags: [lvms, verify]

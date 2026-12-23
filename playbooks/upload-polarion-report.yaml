@@ -1,0 +1,416 @@
+---
+## Disclaimer:
+# This playbook is not officially supported and comes with no guarantees.
+# Use it at your own risk. Be sure to test thoroughly in your environment
+# before deploying to production.
+
+# -----------------------------------------------------------------------------
+# Playbook Name: Upload test reports to Polarion
+# Description  : Delivers mapped test results to Polarion through the Polarion
+#                REST API, optionally converting raw JUnit reports first. It
+#                does not invoke Data Router, Report Portal or Slack. Delivery
+#                and test success are independent: an upload confirms what is
+#                stored in Polarion, not that the tests passed, so the lane's
+#                final JUnit verification must stay enabled.
+#
+#                The caller must supply a REST-enabled server, a token with
+#                project and test record access, and a template that creates a
+#                run with no records.
+#
+# Prerequisites:
+#   - ansible-core 2.16 or later (the command module's expand_argument_vars)
+#   - Python 3.9+ on the bastion; PyYAML as well when conversion is used
+#   - A Polarion personal access token supplied through the existing secret
+#     management path, never a command argument or a tracked file
+#
+# Input modes (choose one):
+#   Prepared reports: set polarion_reports_dir to a directory of Polarion XML on
+#     the bastion. Every top-level *.xml file is read. Cases carrying a
+#     polarion-testcase-id property are uploaded; polarion-testcase-project-id
+#     selects another testcase project and polarion-parameter-* properties
+#     identify parameterized executions. A failure maps to failed, an error or
+#     skipped result maps to blocked, anything else maps to passed. Malformed
+#     XML, duplicate case and parameter pairs, and inputs with no mapped cases
+#     fail before any HTTP request. Input XML is never modified.
+#
+#   Raw or mixed reports: omit polarion_reports_dir and supply
+#     polarion_junit_files plus polarion_mapping_file, adding
+#     polarion_prepared_files when processed reports are also available. The
+#     converter and the mapping are staged in a private temporary directory on
+#     the bastion and run without the Polarion token; the uploader only sees
+#     that run's converted output. Every input needs a distinct basename.
+#     Failed suite setup or teardown and duplicate executions stop preparation
+#     before the uploader starts. To inspect coverage without contacting
+#     Polarion, run scripts/convert-junit-to-polarion.py without --output-dir.
+#
+# Key Tasks:
+#   - Validate the Prow build identity and the selected input mode
+#   - Clear this build's previous CI export before anything is published
+#   - Stage the helpers in a private bastion directory and convert when asked
+#   - Upload through the REST API and read every record back for verification
+#   - Verify the returned receipt belongs to this build and the created run
+#   - Export the verified receipt to SHARED_DIR and clean up the helpers
+#
+# Delivery states (both return successfully and write a receipt):
+#   confirmed  - every testcase was mapped and verified
+#   incomplete - all mapped records were verified, but some cases had no ID.
+#                The run title keeps "[INCOMPLETE: N unmapped]" and the play
+#                warns with the unmapped and unmapped-failure counts. An
+#                unmapped test failure must still fail JUnit verification.
+#                Never repeat an upload only because coverage is incomplete.
+#
+# Receipts and retries:
+#   Before removing a prior receipt or issuing any request, the uploader
+#   exclusively creates <polarion_receipt_file>.attempt.json with mode 0600 and
+#   state preparing. Validation and read-only preflight failures release that
+#   claim; once creation may have been attempted the file stays on the bastion
+#   with state creation_requested, created, confirmed or incomplete. A repeated
+#   invocation with the same receipt path refuses to create another run, even
+#   when the previous create response was lost. There is no automatic resume:
+#   after an ambiguous failure, inspect the attempt file and Polarion before
+#   deliberately starting a new attempt. A failed delivery must never be
+#   inferred to have succeeded from the attempt file alone.
+#
+#   The requested run ID defaults to prow-<BUILD_ID>. Polarion may generate a
+#   different one; the uploader uses the ID from the create response for every
+#   subsequent request, for verification and for the published URL. The receipt
+#   keeps requested_run_id, test_run_id and build_id separately, along with the
+#   run URL, state, record_count, unmapped_count and unmapped_failure_count.
+#
+#   When SHARED_DIR is set, the verified receipt is written on the controller to
+#   $SHARED_DIR/polarion-delivery-<BUILD_ID>.json with mode 0600. A notification
+#   step should require a matching build identity and accept only confirmed or
+#   incomplete. It must never read the private attempt file.
+#
+# Usage:
+# ansible-playbook ./playbooks/upload-polarion-report.yaml \
+#   -i ./inventories/cnf/switch-config.yaml \
+#   --extra-vars "polarion_url=https://polarion.example.com/polarion \
+#   polarion_template_id=TemplateId \
+#   polarion_title='Telco CNF network 4.20' \
+#   polarion_reports_dir=/tmp/polarion-reports"
+#
+# Available Extra Vars (Arguments):
+#
+# polarion_url                 HTTPS base URL ending in /polarion. Required.
+# polarion_token               CI personal access token. Required; task output is suppressed.
+# polarion_template_id         Template ID, not its display title. Required.
+# polarion_title               Final run title, including the lane and OCP version. Required.
+# polarion_project             Target Polarion project. Default: OSE
+# polarion_reports_dir         Prepared-only mode. Directory of Polarion XML on the bastion.
+# polarion_junit_files         Conversion mode. Nonempty list of absolute raw JUnit paths on the bastion.
+# polarion_prepared_files      Optional list of absolute prepared XML paths to include during conversion.
+# polarion_mapping_file        Controller-side YAML mapping in the cnf-polarion format.
+#                              Required for conversion.
+# polarion_testcase_id_prefix  Optional prefix applied to numeric testcase IDs only. No default.
+# polarion_run_id              Requested run ID. Default: prow-<polarion_build_id>
+# polarion_build_id            Prow build ID. Defaults to the BUILD_ID environment variable.
+# polarion_ocp_build           Optional tested OCP build metadata, for example v5.0.3.
+# polarion_receipt_file        Bastion delivery receipt path. Keep it stable across retries.
+#                              Default: /tmp/polarion-<polarion_build_id>.json
+# polarion_ca_file             Optional trusted CA bundle on the bastion. TLS verification stays enabled.
+# polarion_http_timeout        Per-request timeout in seconds. Default: 60
+# polarion_keep_work_dir       Keep the private bastion work directory after a failure, for debugging.
+#                              Default: false. It holds the test ID mapping and the converted XML,
+#                              so remove it once the failure is understood.
+#
+# Offline test suites for the helpers and this playbook:
+#   python3 -m unittest discover -s tests -p 'test_*polarion*.py'
+
+- name: Upload reports to Polarion
+  hosts: bastion
+  gather_facts: false
+  vars:
+    polarion_project: OSE
+    polarion_build_id: "{{ lookup('ansible.builtin.env', 'BUILD_ID') }}"
+    polarion_run_id: "prow-{{ polarion_build_id }}"
+    polarion_receipt_file: "/tmp/polarion-{{ polarion_build_id }}.json"
+    polarion_http_timeout: 60
+    polarion_convert: "{{ polarion_junit_files is defined }}"
+    polarion_shared_dir: "{{ lookup('ansible.builtin.env', 'SHARED_DIR') }}"
+    polarion_shared_receipt: "{{ polarion_shared_dir }}/polarion-delivery-{{ polarion_build_id }}.json"
+
+  tasks:
+    - name: Require the current Prow build identity
+      ansible.builtin.assert:
+        that:
+          - polarion_build_id | string is match('^[0-9]+$')
+          - polarion_shared_dir | length == 0 or ci_build_id | length == 0 or ci_build_id == polarion_build_id | string
+        fail_msg: Set polarion_build_id to the current Prow BUILD_ID before sharing results.
+      vars:
+        ci_build_id: "{{ lookup('ansible.builtin.env', 'BUILD_ID') }}"
+
+    - name: Clear only the previous CI export for this build
+      ansible.builtin.file:
+        path: "{{ polarion_shared_receipt }}"
+        state: absent
+      delegate_to: localhost
+      when: polarion_shared_dir | length > 0
+
+    - name: Require Polarion upload inputs
+      ansible.builtin.assert:
+        that:
+          - polarion_url | default('') is match('^https://')
+          - polarion_token | default('') | trim | length > 0
+          - polarion_template_id | default('') | length > 0
+          - polarion_title | default('') | length > 0
+          - polarion_http_timeout | int > 0
+        # assert reports only the condition text, never a variable's value, so
+        # the token stays private without no_log hiding this fail_msg.
+        fail_msg: Supply the Polarion URL, token, template ID, title and a positive timeout.
+
+    - name: Require the prepared directory when conversion is disabled
+      ansible.builtin.assert:
+        that:
+          - polarion_reports_dir | default('') is match('^/')
+          - polarion_prepared_files is not defined
+        fail_msg: >-
+          Supply polarion_reports_dir as an absolute bastion path, or use
+          polarion_junit_files with optional polarion_prepared_files.
+      when: not polarion_convert
+
+    - name: Require explicit bastion inputs and the controller mapping file for conversion
+      ansible.builtin.assert:
+        that:
+          - polarion_reports_dir is not defined
+          - polarion_mapping_file | default('') | length > 0
+          - polarion_junit_files | type_debug == 'list'
+          - polarion_junit_files | length > 0
+          - polarion_prepared_files | default([]) | type_debug == 'list'
+          - (polarion_junit_files + (polarion_prepared_files | default([]))) | reject('match', '^/') | list | length == 0
+        fail_msg: Use polarion_mapping_file and lists of absolute XML paths instead of polarion_reports_dir.
+      when: polarion_convert
+
+    - name: Publish and confirm Polarion results
+      block:
+        - name: Create a private Polarion uploader directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: "polarion-{{ polarion_build_id }}-"
+          register: polarion_work_dir
+
+        - name: Copy the Polarion uploader to the bastion
+          ansible.builtin.copy:
+            src: ../scripts/upload-polarion-report.py
+            dest: "{{ polarion_work_dir.path }}/upload-polarion-report.py"
+            mode: "0700"
+
+        - name: Convert raw JUnit and check the combined report set
+          when: polarion_convert
+          block:
+            - name: Stage the converter and its mapping without credentials
+              ansible.builtin.copy:
+                src: "{{ item.src }}"
+                dest: "{{ polarion_work_dir.path }}/{{ item.name }}"
+                mode: "{{ item.mode }}"
+              loop:
+                - {src: ../scripts/convert-junit-to-polarion.py, name: convert-junit-to-polarion.py, mode: "0700"}
+                - {src: "{{ polarion_mapping_file }}", name: test_id_mapping.yaml, mode: "0600"}
+
+            - name: Prepare the current build's XML in the private work directory
+              ansible.builtin.command:
+                argv: >-
+                  {{ [polarion_work_dir.path ~ '/convert-junit-to-polarion.py',
+                      '--mapping', polarion_work_dir.path ~ '/test_id_mapping.yaml',
+                      '--project', polarion_project,
+                      '--testcase-id-prefix', polarion_testcase_id_prefix | default(''),
+                      '--output-dir', polarion_work_dir.path ~ '/reports']
+                     + (polarion_prepared_files | default([]) | map('regex_replace', '^', '--prepared=') | list)
+                     + ['--'] + polarion_junit_files }}
+                expand_argument_vars: false
+              changed_when: true
+
+        - name: Upload prepared results through the Polarion REST API
+          ansible.builtin.command:
+            argv:
+              - "{{ polarion_work_dir.path }}/upload-polarion-report.py"
+              - --token-stdin
+              - --url
+              - "{{ polarion_url }}"
+              - --project
+              - "{{ polarion_project }}"
+              - --template-id
+              - "{{ polarion_template_id }}"
+              - --run-id
+              - "{{ polarion_run_id }}"
+              - --build-id
+              - "{{ polarion_build_id | string }}"
+              - --title
+              - "{{ polarion_title }}"
+              - --reports-dir
+              - "{{ polarion_work_dir.path ~ '/reports' if polarion_convert else polarion_reports_dir }}"
+              - --receipt-file
+              - "{{ polarion_receipt_file }}"
+              - --timeout
+              - "{{ polarion_http_timeout | string }}"
+              - --build
+              - "{{ polarion_ocp_build | default('') }}"
+              - --ca-file
+              - "{{ polarion_ca_file | default('') }}"
+              - --testcase-id-prefix
+              - "{{ polarion_testcase_id_prefix | default('') }}"
+            expand_argument_vars: false
+            # Task environment is printed in verbose connection diagnostics.
+            stdin: "{{ polarion_token | trim }}"
+            stdin_add_newline: false
+          register: polarion_upload
+          changed_when: true
+          no_log: true
+
+      rescue:
+        - name: Record that this Polarion run failed
+          ansible.builtin.set_fact:
+            polarion_run_failed: true
+
+        - name: Stop before uploading when preparation fails
+          ansible.builtin.fail:
+            msg: Polarion preparation failed. No upload was attempted.
+          when: polarion_upload is not defined
+
+        # The command may also fail in the interpreter or OS. Only expose
+        # recognized helper diagnostics; never forward arbitrary stderr.
+        - name: Select a safe Polarion failure reason
+          ansible.builtin.set_fact:
+            polarion_upload_failure_reason: >-
+              {{ polarion_error_body if polarion_error_body in polarion_known_upload_errors
+                 else ('Polarion HTTP request failed (status ' ~ polarion_http_status[0] ~ ')'
+                       if polarion_http_status | length == 1
+                       else 'Unrecognized uploader failure; details remain hidden') }}
+          vars:
+            polarion_error_bodies: >-
+              {{ (ansible_failed_result.stderr | default('') | trim)
+                 | regex_findall('^Polarion upload failed: (.*)[.] No confirmed receipt was written[.]$') }}
+            polarion_error_body: "{{ polarion_error_bodies | first | default('') }}"
+            polarion_http_status: >-
+              {{ polarion_error_body
+                 | regex_findall('^Polarion HTTP request failed [(]status ([1-5][0-9]{2})[)]$') }}
+            polarion_known_upload_errors:
+              - An upload attempt is already recorded; inspect it before retrying
+              - Polarion did not confirm one created test run
+              - Polarion returned an unexpected created test run identity
+              - A numeric Prow build ID and a nonempty title are required
+              - A test case has conflicting result elements
+              - A test suite setup or teardown failed
+              - An XML report contains no test cases
+              - Cannot read a valid XML report
+              - Duplicate Polarion case and parameters across input reports
+              - Invalid Polarion URL
+              - Invalid Polarion URL path
+              - Invalid Polarion identifier
+              - Invalid test duration
+              - Missing or duplicate Polarion property value
+              - No mapped XML test results were found
+              - Numeric testcase IDs require an explicit --testcase-id-prefix
+              - Polarion URL must use HTTPS without credentials, query or fragment
+              - Polarion authentication token is missing or invalid
+              - Polarion connection or TLS request failed; no automatic retry
+              - Polarion did not confirm one created test record
+              - Polarion parameter name is empty
+              - Polarion returned an invalid collection
+              - Polarion returned an invalid parameter
+              - Polarion returned an invalid response
+              - Polarion returned an invalid test record
+              - Polarion returned an unexpected HTTP status
+              - Polarion returned an unexpected or duplicate created record
+              - Polarion returned an unexpected test record identity
+              - Polarion returned invalid JSON
+              - Polarion returned invalid pagination
+              - Read-back did not confirm a test duration
+              - Read-back did not confirm a test result
+              - Read-back did not confirm test parameters
+              - Read-back did not confirm the exact set of uploaded test records
+              - Reports directory does not exist
+              - Template created a nonempty test run; no records were uploaded
+              - Test run already exists; refusing to overwrite or retry it
+              - Timeout must be a positive number
+              - Unsafe or cyclic Polarion pagination link
+              - XML document type declarations are not accepted
+              - XML report root must be testsuite or testsuites
+              - local file, TLS configuration or response error
+          no_log: true
+
+        - name: Fail when Polarion delivery was not confirmed
+          ansible.builtin.fail:
+            msg: >-
+              Polarion delivery for {{ polarion_run_id }} was not confirmed.
+              Reason: {{ polarion_upload_failure_reason }}.
+              Command exit status: {{ ansible_failed_result.rc | default(-1) | int }}.
+              Inspect {{ polarion_receipt_file }}.attempt.json and any existing
+              receipt for the actual run ID before retrying; a failed request
+              may already have created partial results.
+
+      always:
+        # The directory holds the mapping and the converted XML, so it is
+        # removed even after a failure unless an operator asks to keep it.
+        - name: Remove the temporary Polarion uploader
+          ansible.builtin.file:
+            path: "{{ polarion_work_dir.path }}"
+            state: absent
+          when:
+            - polarion_work_dir.path is defined
+            - not (polarion_keep_work_dir | default(false) | bool
+                   and polarion_run_failed | default(false) | bool)
+
+        - name: Report the retained Polarion work directory
+          ansible.builtin.debug:
+            msg: >-
+              Kept {{ polarion_work_dir.path }} on the bastion for debugging.
+              It contains the test ID mapping and the converted XML. Remove it
+              once the failure is understood.
+          when:
+            - polarion_work_dir.path is defined
+            - polarion_keep_work_dir | default(false) | bool
+            - polarion_run_failed | default(false) | bool
+
+    # Verbose logs must not expose unexpected fields before the receipt is validated.
+    - name: Read the compact Polarion delivery receipt
+      ansible.builtin.set_fact:
+        polarion_delivery: "{{ polarion_upload.stdout | from_json }}"
+      no_log: true
+
+    - name: Verify the receipt belongs to this build and the server-assigned run
+      ansible.builtin.assert:
+        that:
+          - polarion_delivery.build_id == polarion_build_id | string
+          - polarion_delivery.requested_run_id == polarion_run_id
+          - polarion_delivery.project == polarion_project
+          - polarion_delivery.test_run_id | length > 0
+          - polarion_delivery.url == expected_url
+          - polarion_delivery.record_count is integer and polarion_delivery.record_count > 0
+          - polarion_delivery.unmapped_count is integer and polarion_delivery.unmapped_failure_count is integer
+          - polarion_delivery.unmapped_count >= polarion_delivery.unmapped_failure_count >= 0
+          - polarion_delivery.state == ('incomplete' if polarion_delivery.unmapped_count > 0 else 'confirmed')
+          - polarion_delivery.keys() | difference(receipt_fields) | length == 0
+        fail_msg: Invalid Polarion receipt. Inspect the attempt before retrying.
+      vars:
+        expected_url: >-
+          {{ (polarion_url | regex_replace('/+$', '')) ~ '/#/project/' ~ (polarion_project | urlencode)
+             ~ '/testrun?' ~ ({'id': polarion_delivery.test_run_id} | urlencode) }}
+        receipt_fields:
+          - build_id
+          - requested_run_id
+          - project
+          - test_run_id
+          - url
+          - state
+          - record_count
+          - unmapped_count
+          - unmapped_failure_count
+
+    - name: Warn when verified Polarion delivery has incomplete coverage
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: Polarion coverage incomplete. Verified {{ polarion_delivery.record_count | int }} mapped results.
+          {{ polarion_delivery.unmapped_count | int }} unmapped.
+          Of the unmapped cases, {{ polarion_delivery.unmapped_failure_count | int }} failed or had errors.
+          See {{ polarion_receipt_file }}.attempt.json on the bastion. Do not repeat this upload.
+      when: polarion_delivery.state == 'incomplete'
+
+    - name: Share only the verified receipt with subsequent CI steps
+      ansible.builtin.copy:
+        content: "{{ polarion_delivery | to_json }}"
+        dest: "{{ polarion_shared_receipt }}"
+        mode: "0600"
+      delegate_to: localhost
+      when: polarion_shared_dir | length > 0
+      no_log: true

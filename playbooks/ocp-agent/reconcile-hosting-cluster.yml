@@ -1,0 +1,87 @@
+---
+- name: Reconcile KNI-QE-53 hosting prerequisites
+  hosts: bastion
+  gather_facts: false
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+  vars:
+    kubeconfig: "{{ hosting_kubeconfig_remote_path }}"
+    validate_certs: "{{ not skip_ssl_verify }}"
+  pre_tasks:
+    - name: Stage hosting cluster credentials on bastion
+      ansible.builtin.import_tasks: tasks/stage-runner-assets.yml
+      tags: [always]
+
+  tasks:
+    - name: Check hosting kubeconfig path
+      ansible.builtin.stat:
+        path: "{{ kubeconfig }}"
+      register: hosting_kubeconfig_stat
+      tags: [always]
+
+    - name: Require hosting cluster credentials
+      ansible.builtin.assert:
+        that:
+          - hosting_kubeconfig | length > 0
+          - hosting_kubeconfig_stat.stat.exists
+        fail_msg: >-
+          Set HOST_KUBECONFIG or KUBECONFIG to a readable hosting-cluster
+          kubeconfig before running this playbook.
+      tags: [always]
+
+    - name: Read hosting OpenShift version
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        api_version: config.openshift.io/v1
+        kind: ClusterVersion
+        name: version
+      register: hosting_cluster_version
+      tags: [always]
+
+    - name: Derive hosting OCP and compatible CNV minor versions
+      ansible.builtin.set_fact:
+        hosting_ocp_version: "{{ hosting_cluster_version.resources[0].status.desired.version }}"
+        hosting_ocp_minor: "{{ hosting_cluster_version.resources[0].status.desired.version | regex_replace('^(\\d+\\.\\d+).*$', '\\1') }}"
+      when: hosting_cluster_version.resources | length > 0
+      tags: [always]
+
+    - name: Validate OCP to CNV version mapping
+      ansible.builtin.assert:
+        that:
+          - hosting_ocp_minor in ocp_cnv_version_mapping
+          - hosting_ocp_minor == hosting_ocp_minor_expected
+        fail_msg: >-
+          The detected hosting OCP version ({{ hosting_ocp_version | default('unknown') }})
+          does not match the KNI-QE-53 hosting version profile or has no OCP-to-CNV mapping.
+          Review ocp_cnv_version_mapping and the site profile before proceeding.
+      tags: [always]
+
+    - name: Select CNV minor version from the mapping
+      ansible.builtin.set_fact:
+        cnv_version: "{{ ocp_cnv_version_mapping[hosting_ocp_minor] }}"
+      tags: [always]
+
+    - name: Validate selected CNV catalog mode
+      ansible.builtin.assert:
+        that:
+          - cnv_catalog_mode in ['production', 'nightly']
+          - hosting_prerequisite_mode in ['adopt-existing', 'install-missing']
+        fail_msg: >-
+          cnv_catalog_mode must be production or nightly, and
+          hosting_prerequisite_mode must be adopt-existing or install-missing.
+      tags: [always]
+    - name: Configure LVMS
+      ansible.builtin.import_tasks: tasks/lvms.yml
+
+    - name: Install or verify CNV
+      ansible.builtin.import_tasks: tasks/cnv.yml
+
+    - name: Configure physnet localnet
+      ansible.builtin.import_tasks: tasks/physnet.yml
+
+    - name: Configure NFS provisioner and StorageClass
+      ansible.builtin.import_tasks: tasks/nfs-storage.yml
+
+    - name: Deploy kubevirt-redfish
+      ansible.builtin.import_tasks: tasks/redfish.yml

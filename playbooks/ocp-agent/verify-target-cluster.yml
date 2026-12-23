@@ -1,0 +1,173 @@
+---
+- name: Verify the installed Agent-Based target cluster
+  hosts: bastion
+  gather_facts: false
+  become: false
+  vars:
+    stage_hosting_kubeconfig: false
+    kubeconfig: "{{ hosting_kubeconfig_remote_path }}"
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  pre_tasks:
+    - name: Prepare remote workspace and Python dependencies
+      ansible.builtin.import_tasks: tasks/stage-runner-assets.yml
+      tags: [always]
+
+  tasks:
+    - name: Set KUBECONFIG for new cluster
+      ansible.builtin.set_fact:
+        new_cluster_kubeconfig: "{{ ocp_install_dir }}/auth/kubeconfig"
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Verify kubeconfig exists
+      ansible.builtin.stat:
+        path: "{{ new_cluster_kubeconfig }}"
+      register: new_kubeconfig
+      failed_when: not new_kubeconfig.stat.exists
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Test cluster access - Get nodes
+      ansible.builtin.command:
+        cmd: "{{ ocp_agent_remote_bin_dir }}/oc --kubeconfig={{ new_cluster_kubeconfig }} get nodes"
+      register: nodes_output
+      changed_when: false
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Display cluster nodes
+      ansible.builtin.debug:
+        msg: "{{ nodes_output.stdout_lines }}"
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Test cluster access - Get cluster operators
+      ansible.builtin.command:
+        cmd: "{{ ocp_agent_remote_bin_dir }}/oc --kubeconfig={{ new_cluster_kubeconfig }} get clusteroperators"
+      register: co_output
+      changed_when: false
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Display cluster operators
+      ansible.builtin.debug:
+        msg: "{{ co_output.stdout_lines }}"
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Read cluster operator conditions
+      ansible.builtin.command:
+        argv:
+          - "{{ ocp_agent_remote_bin_dir }}/oc"
+          - "--kubeconfig={{ new_cluster_kubeconfig }}"
+          - get
+          - clusteroperators
+          - -o
+          - json
+      register: cluster_operators_json
+      changed_when: false
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Find degraded cluster operators
+      ansible.builtin.set_fact:
+        degraded_co: >-
+          {%- set degraded = [] -%}
+          {%- for operator in (cluster_operators_json.stdout | from_json).items -%}
+            {%- for condition in operator.status.conditions | default([]) -%}
+              {%- if condition.type == 'Degraded' and condition.status == 'True' -%}
+                {%- set _ = degraded.append(operator.metadata.name) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ degraded | unique | join(' ') }}
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Warn about degraded operators
+      ansible.builtin.debug:
+        msg: "WARNING: Degraded cluster operators: {{ degraded_co | trim }}"
+      when: degraded_co | trim | length > 0
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Test cluster access - Get cluster version
+      ansible.builtin.command:
+        cmd: "{{ ocp_agent_remote_bin_dir }}/oc --kubeconfig={{ new_cluster_kubeconfig }} get clusterversion"
+      register: cv_output
+      changed_when: false
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Display cluster version
+      ansible.builtin.debug:
+        msg: "{{ cv_output.stdout_lines }}"
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Get console URL
+      ansible.builtin.command:
+        cmd: "{{ ocp_agent_remote_bin_dir }}/oc --kubeconfig={{ new_cluster_kubeconfig }} whoami --show-console"
+      register: console_url
+      changed_when: false
+      failed_when: false
+      tags:
+        - never
+        - install
+        - test
+
+    - name: Display installation summary
+      ansible.builtin.debug:
+        msg: |
+          ============================================================
+          OpenShift Installation Complete!
+          ============================================================
+
+          Cluster Name: {{ ocp_cluster_name }}
+          Base Domain: {{ ocp_base_domain }}
+          API URL: https://api.{{ ocp_cluster_name }}.{{ ocp_base_domain }}:6443
+          Console URL: {{ console_url.stdout | default('https://console-openshift-console.apps.' + ocp_cluster_name + '.' + ocp_base_domain) }}
+
+          Kubeconfig: {{ new_cluster_kubeconfig }}
+          Kubeadmin credentials are stored in the protected auth/ files under {{ ocp_install_dir }}.
+
+          To access the cluster:
+            export KUBECONFIG={{ new_cluster_kubeconfig }}
+            {{ ocp_agent_remote_bin_dir }}/oc get nodes
+
+          Nodes:
+          {{ nodes_output.stdout }}
+
+          {% if degraded_co | length > 0 %}
+          WARNING: Some cluster operators are degraded: {{ degraded_co }}
+          {% else %}
+          All cluster operators are healthy!
+          {% endif %}
+      tags:
+        - never
+        - install
+        - test

@@ -1,0 +1,68 @@
+---
+apiVersion: v1
+metadata:
+  name: {{ ocp_cluster_name }}
+baseDomain: {{ ocp_base_domain }}
+
+# Control plane configuration
+controlPlane:
+  architecture: amd64
+  hyperthreading: Enabled
+  name: master
+  replicas: {{ ocp_master_replicas }}
+
+# Compute configuration (workers)
+compute:
+  - architecture: amd64
+    hyperthreading: Enabled
+    name: worker
+    replicas: {{ ocp_worker_replicas }}
+
+# Network configuration
+networking:
+  networkType: OVNKubernetes
+  clusterNetwork:
+    - cidr: {{ ocp_cluster_network_cidr }}
+      hostPrefix: {{ ocp_cluster_network_prefix }}
+  serviceNetwork:
+    - {{ ocp_service_network_cidr }}
+  machineNetwork:
+    - cidr: {{ ocp_machine_network_cidr }}
+
+# Platform configuration - baremetal for agent-based install with BMC management
+platform:
+  baremetal:
+    # Disable provisioning network - not needed for agent-based install on virtual infrastructure
+    # Nodes are provisioned via agent ISO, not PXE boot
+    provisioningNetwork: Disabled
+{% if ocp_external_load_balancer | default(false) %}
+    # User-managed load balancer - OpenShift won't deploy keepalived/haproxy
+    # You must configure external LB to forward:
+    #   - API VIP:6443 → master nodes:6443 (kube-apiserver)
+    #   - Ingress VIP:443 → master/worker nodes:443 (router)
+    #   - Ingress VIP:80 → master/worker nodes:80 (router)
+    loadBalancer:
+      type: UserManaged
+{% endif %}
+    apiVIPs:
+      - {{ ocp_api_vip }}
+    ingressVIPs:
+      - {{ ocp_ingress_vip }}
+    # Note: Host definitions (bootMACAddress, bmc, rootDeviceHints) are in agent-config.yaml
+    # which is the primary source for agent-based installs
+
+# Pull secret for accessing Red Hat registries
+pullSecret: '{{ ocp_pull_secret }}'
+
+# SSH key(s) for node access
+sshKey: |
+{% for key in ocp_ssh_authorized_keys %}
+  {{ key }}
+{% endfor %}
+
+# Additional trust bundle (optional - for disconnected installs)
+# additionalTrustBundle: |
+#   -----BEGIN CERTIFICATE-----
+#   ...
+#   -----END CERTIFICATE-----
+

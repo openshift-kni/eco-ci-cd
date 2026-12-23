@@ -1,0 +1,290 @@
+---
+- name: Explicitly change the CNV release track
+  hosts: bastion
+  gather_facts: false
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+  vars:
+    kubeconfig: "{{ hosting_kubeconfig_remote_path }}"
+    validate_certs: "{{ not skip_ssl_verify }}"
+    cnv_upgrade_target_source: "{{ cnv_catalog_name if (cnv_upgrade_target_mode | default('')) == 'nightly' else 'redhat-operators' }}"
+    cnv_upgrade_target_channel: "{{ 'nightly-' ~ cnv_version if (cnv_upgrade_target_mode | default('')) == 'nightly' else 'stable' }}"
+  pre_tasks:
+    - name: Stage hosting cluster credentials on bastion
+      ansible.builtin.import_tasks: tasks/stage-runner-assets.yml
+      tags: [always]
+
+  tasks:
+    - name: Require an explicit target release track
+      ansible.builtin.assert:
+        that:
+          - cnv_upgrade_target_mode | default('') in ['production', 'nightly']
+          - hosting_kubeconfig | length > 0
+        fail_msg: >-
+          Set cnv_upgrade_target_mode=production or nightly and provide
+          HOST_KUBECONFIG/KUBECONFIG. This playbook intentionally changes the
+          existing CNV Subscription and catalog release track.
+      tags: [always]
+
+    - name: Read hosting OpenShift version
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        api_version: config.openshift.io/v1
+        kind: ClusterVersion
+        name: version
+      register: hosting_cluster_version
+      tags: [always]
+
+    - name: Derive compatible CNV version
+      ansible.builtin.set_fact:
+        hosting_ocp_version: "{{ hosting_cluster_version.resources[0].status.desired.version }}"
+        hosting_ocp_minor: "{{ hosting_cluster_version.resources[0].status.desired.version | regex_replace('^(\\d+\\.\\d+).*$', '\\1') }}"
+      tags: [always]
+
+    - name: Validate the OCP-to-CNV mapping
+      ansible.builtin.assert:
+        that:
+          - hosting_ocp_minor in ocp_cnv_version_mapping
+          - hosting_ocp_minor == hosting_ocp_minor_expected
+        fail_msg: >-
+          No verified CNV mapping matches hosting OCP {{ hosting_ocp_version }}.
+          Check the profile mapping before changing the CNV release track.
+      tags: [always]
+
+    - name: Select CNV version from the mapping
+      ansible.builtin.set_fact:
+        cnv_version: "{{ ocp_cnv_version_mapping[hosting_ocp_minor] }}"
+      tags: [always]
+
+    - name: Read existing CNV Subscription
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        api_version: operators.coreos.com/v1alpha1
+        kind: Subscription
+        name: "{{ cnv_subscription_name }}"
+        namespace: "{{ cnv_namespace }}"
+      register: current_cnv_subscription
+      tags: [cnv]
+
+    - name: Require installed CNV Subscription
+      ansible.builtin.assert:
+        that: current_cnv_subscription.resources | length > 0
+        fail_msg: >-
+          CNV Subscription {{ cnv_subscription_name }} was not found in
+          {{ cnv_namespace }}. Run deploy-hosting-prerequisites.yml first.
+      tags: [cnv]
+
+    - name: Create or update the target CNV nightly CatalogSource
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        state: present
+        definition:
+          apiVersion: operators.coreos.com/v1alpha1
+          kind: CatalogSource
+          metadata:
+            name: "{{ cnv_catalog_name }}"
+            namespace: openshift-marketplace
+          spec:
+            sourceType: grpc
+            image: "{{ cnv_nightly_catalog_image }}:{{ cnv_version }}"
+            displayName: OpenShift Virtualization Nightly Index
+            publisher: Red Hat
+            updateStrategy:
+              registryPoll:
+                interval: "{{ cnv_catalog_poll_interval }}"
+      when: cnv_upgrade_target_mode == 'nightly'
+      tags: [cnv, catalog]
+
+    - name: Wait for target CNV CatalogSource to be ready
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        api_version: operators.coreos.com/v1alpha1
+        kind: CatalogSource
+        name: "{{ cnv_upgrade_target_source }}"
+        namespace: openshift-marketplace
+      register: target_cnv_catalog
+      until: >-
+        target_cnv_catalog.resources | length > 0 and
+        (target_cnv_catalog.resources[0].status.connectionState.lastObservedState | default('READY')) == 'READY'
+      retries: 60
+      delay: 10
+      tags: [cnv, catalog]
+
+    - name: Read target CNV PackageManifest
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        api_version: packages.operators.coreos.com/v1
+        kind: PackageManifest
+        namespace: "{{ cnv_package_manifest_namespace | default(cnv_namespace) }}"
+        label_selectors:
+          - "catalog={{ cnv_upgrade_target_source }}"
+      register: target_cnv_package
+      until: >-
+        target_cnv_package.resources | selectattr('status.packageName', 'defined')
+          | selectattr('status.packageName', 'equalto', cnv_package_name) | list | length > 0
+      retries: 60
+      delay: 10
+      tags: [cnv]
+
+    - name: Resolve target CNV CSV
+      ansible.builtin.set_fact:
+        cnv_target_csv: >-
+          {{ (((target_cnv_package.resources
+              | selectattr('status.packageName', 'defined')
+              | selectattr('status.packageName', 'equalto', cnv_package_name)
+              | list | first).status.channels)
+              | selectattr('name', 'equalto', cnv_upgrade_target_channel)
+              | map(attribute='currentCSV') | list | first) | default('') }}
+      tags: [cnv]
+
+    - name: Require target CNV channel and CSV
+      ansible.builtin.assert:
+        that: cnv_target_csv | length > 0
+        fail_msg: >-
+          {{ cnv_package_name }} has no current CSV in channel
+          {{ cnv_upgrade_target_channel }} from {{ cnv_upgrade_target_source }}.
+          Check the catalog and OCP/CNV version mapping.
+      tags: [cnv]
+
+    - name: Update CNV Subscription to the selected release track
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        state: present
+        definition:
+          apiVersion: operators.coreos.com/v1alpha1
+          kind: Subscription
+          metadata:
+            name: "{{ cnv_subscription_name }}"
+            namespace: "{{ cnv_namespace }}"
+          spec:
+            channel: "{{ cnv_upgrade_target_channel }}"
+            installPlanApproval: "{{ cnv_upgrade_install_plan_approval | default('Manual') }}"
+            name: "{{ cnv_package_name }}"
+            source: "{{ cnv_upgrade_target_source }}"
+            sourceNamespace: openshift-marketplace
+            startingCSV: "{{ cnv_target_csv }}"
+      tags: [cnv, subscription]
+
+    - name: Wait for a pending CNV InstallPlan
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        api_version: operators.coreos.com/v1alpha1
+        kind: Subscription
+        name: "{{ cnv_subscription_name }}"
+        namespace: "{{ cnv_namespace }}"
+      register: updated_cnv_subscription
+      until: >-
+        updated_cnv_subscription.resources | length > 0 and
+        (updated_cnv_subscription.resources[0].status.installPlanRef.name | default('') | length > 0 or
+         updated_cnv_subscription.resources[0].status.installedCSV | default('') == cnv_target_csv)
+      retries: 60
+      delay: 10
+      tags: [cnv, subscription]
+
+    - name: Read pending CNV InstallPlan
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        api_version: operators.coreos.com/v1alpha1
+        kind: InstallPlan
+        name: "{{ updated_cnv_subscription.resources[0].status.installPlanRef.name | default('') }}"
+        namespace: "{{ cnv_namespace }}"
+      register: cnv_install_plan
+      when: updated_cnv_subscription.resources[0].status.installPlanRef.name | default('') | length > 0
+      tags: [cnv, subscription]
+
+    - name: Approve the InstallPlan only when explicitly requested
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        state: patched
+        api_version: operators.coreos.com/v1alpha1
+        kind: InstallPlan
+        name: "{{ cnv_install_plan.resources[0].metadata.name }}"
+        namespace: "{{ cnv_namespace }}"
+        definition:
+          spec:
+            approved: true
+      when:
+        - cnv_install_plan.resources | default([]) | length > 0
+        - cnv_upgrade_install_plan_approval | default('Manual') == 'Manual'
+        - cnv_upgrade_approve_installplan | default(false) | bool
+      tags: [cnv, approve]
+
+    - name: Report InstallPlan awaiting manual approval
+      ansible.builtin.debug:
+        msg: >-
+          CNV release track is set to {{ cnv_upgrade_target_mode }}
+          ({{ cnv_upgrade_target_channel }}). InstallPlan
+          {{ cnv_install_plan.resources[0].metadata.name }} is pending approval.
+          Review it, then approve with
+          oc -n {{ cnv_namespace }} patch installplan
+          {{ cnv_install_plan.resources[0].metadata.name }}
+          --type merge -p '{"spec":{"approved":true}}', or rerun this playbook
+          with cnv_upgrade_approve_installplan=true.
+      when:
+        - cnv_install_plan.resources | default([]) | length > 0
+        - cnv_upgrade_install_plan_approval | default('Manual') == 'Manual'
+        - not (cnv_upgrade_approve_installplan | default(false) | bool)
+        - not (cnv_install_plan.resources[0].spec.approved | default(false) | bool)
+      tags: [cnv, approve]
+
+    - name: Stop while manual approval is pending
+      ansible.builtin.meta: end_play
+      when:
+        - cnv_install_plan.resources | default([]) | length > 0
+        - cnv_upgrade_install_plan_approval | default('Manual') == 'Manual'
+        - not (cnv_install_plan.resources[0].spec.approved | default(false) | bool)
+        - not (cnv_upgrade_approve_installplan | default(false) | bool)
+      tags: [cnv, approve]
+
+    - name: Wait for target CNV CSV to succeed
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        api_version: operators.coreos.com/v1alpha1
+        kind: ClusterServiceVersion
+        name: "{{ cnv_target_csv }}"
+        namespace: "{{ cnv_namespace }}"
+      register: upgraded_cnv_csv
+      until: >-
+        upgraded_cnv_csv.resources | length > 0 and
+        upgraded_cnv_csv.resources[0].status.phase | default('') == 'Succeeded'
+      retries: 120
+      delay: 10
+      tags: [cnv]
+
+    - name: Wait for HyperConverged Available after CNV track change
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ validate_certs }}"
+        api_version: hco.kubevirt.io/v1beta1
+        kind: HyperConverged
+        name: "{{ cnv_hyperconverged_name }}"
+        namespace: "{{ cnv_namespace }}"
+      register: upgraded_hco
+      until: >-
+        upgraded_hco.resources | length > 0 and
+        (upgraded_hco.resources[0].status.conditions | default([])
+          | selectattr('type', 'equalto', 'Available')
+          | selectattr('status', 'equalto', 'True') | list | length > 0)
+      retries: 180
+      delay: 10
+      tags: [cnv]
+
+    - name: Report upgraded CNV release track
+      ansible.builtin.debug:
+        msg: >-
+          CNV Subscription now uses {{ cnv_upgrade_target_source }}/{{ cnv_upgrade_target_channel }}
+          on OCP {{ hosting_ocp_version }}. Installed CSV:
+          {{ updated_cnv_subscription.resources[0].status.installedCSV }}.
+          Rerun deploy-hosting-prerequisites.yml to reconcile the matching
+          kubevirt-redfish component image and verify related services.
+      tags: [cnv]

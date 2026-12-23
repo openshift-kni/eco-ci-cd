@@ -1,0 +1,18 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ redfish_rbac.cluster_role_binding_name }}
+  labels:
+    app.kubernetes.io/name: kubevirt-redfish
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/managed-by: ansible
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ redfish_rbac.cluster_role_name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ redfish_rbac.service_account_name }}
+    namespace: {{ redfish_namespace }}
+

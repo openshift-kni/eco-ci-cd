@@ -1,0 +1,60 @@
+---
+- name: Ensure remote Agent workspace and secret directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ ocp_agent_remote_root }}"
+    - "{{ ocp_agent_remote_root }}/secrets"
+
+- name: Check runner hosting kubeconfig exists
+  ansible.builtin.stat:
+    path: "{{ kubeconfig_path | default(hosting_kubeconfig) | expanduser }}"
+  delegate_to: localhost
+  become: false
+  register: runner_hosting_kubeconfig_stat
+  when: stage_hosting_kubeconfig | default(true) | bool
+
+- name: Require runner hosting kubeconfig
+  ansible.builtin.assert:
+    that: runner_hosting_kubeconfig_stat.stat.exists
+    fail_msg: >-
+      Hosting kubeconfig not found on the Ansible runner at
+      {{ kubeconfig_path | default(hosting_kubeconfig) | expanduser }}.
+      Set HOST_KUBECONFIG or KUBECONFIG to its local path.
+  when: stage_hosting_kubeconfig | default(true) | bool
+
+- name: Stage hosting kubeconfig on bastion
+  ansible.builtin.copy:
+    src: "{{ kubeconfig_path | default(hosting_kubeconfig) | expanduser }}"
+    dest: "{{ hosting_kubeconfig_remote_path }}"
+    mode: "0600"
+  no_log: true
+  when: stage_hosting_kubeconfig | default(true) | bool
+
+- name: Check runner target pull secret exists
+  ansible.builtin.stat:
+    path: "{{ ocp_pull_secret_path | expanduser }}"
+  delegate_to: localhost
+  become: false
+  register: runner_pull_secret_stat
+  failed_when: false
+  when: stage_pull_secret | default(false) | bool
+
+- name: Stage target pull secret on bastion
+  ansible.builtin.copy:
+    src: "{{ ocp_pull_secret_path | expanduser }}"
+    dest: "{{ ocp_pull_secret_remote_path }}"
+    mode: "0600"
+  no_log: true
+  when:
+    - stage_pull_secret | default(false) | bool
+    - runner_pull_secret_stat.stat.exists | default(false)
+
+- name: Ensure Kubernetes Python clients are available on bastion
+  ansible.builtin.pip:
+    name:
+      - kubernetes==33.1.0
+      - openshift
+    state: present

@@ -64,18 +64,3 @@
   when:
     - nrop_config_apply_perf_profile | bool
     - not (nrop_config_operator_only | bool)
-
-- name: Deploy Sample Device
-  when:
-    - deploy_performance_profile_only | bool is false
-    - not (nrop_config_operator_only | bool)
-    - nrop_config_deploy_sample_devices | bool
-  ansible.builtin.include_tasks: deploy_manifest.yml
-  vars:
-    template_name: "templates/{{ item }}.yaml.j2"
-    manifest_name: "{{ item }}.yaml"
-  loop:
-    - "setup-sample-device"
-    - "sample-device-A"
-    - "sample-device-B"
-    - "sample-device-C"

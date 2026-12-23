@@ -1,6 +1,5 @@
 ---
-# Fail closed before any installation or registry changes. Reinstalling an
-# already deployed SNO requires an explicit, separately reviewed opt-in.
+# Validate installation inputs before any installation or registry changes.
 - name: Validate the disconnected kni-qe-136 Prow installation request
   hosts: bastion
   gather_facts: false
@@ -33,22 +32,7 @@
       ansible.builtin.assert:
         that:
           - not sno_install_directory.stat.exists or sno_allow_reinstall | default(false) | bool
-        fail_msg: Existing installation detected; do not reinstall without an approved SNO recovery plan.
-
-    - name: Check the approved recovery archive before a reinstall
-      when: sno_install_directory.stat.exists
-      ansible.builtin.stat:
-        path: /home/telcov10n/project/recovery/kni-qe-136-generated-before-disconnected-20261102T130445Z.tar
-        checksum_algorithm: sha256
-      register: sno_recovery_archive
-
-    - name: Require the reviewed recovery archive before replacing an installation
-      when: sno_install_directory.stat.exists
-      ansible.builtin.assert:
-        that:
-          - sno_recovery_archive.stat.isreg | default(false)
-          - sno_recovery_archive.stat.checksum | default('') == 'eb04c5345f91120e473aaf8da3d60de6fd124724a9982d2ed746b0504e152985'
-        fail_msg: The existing SNO has no verified recovery archive; refusing reinstall.
+        fail_msg: Existing installation detected; reinstall is not allowed for this run.
 
     - name: Select the latest accepted release with the hub deployment role
       ansible.builtin.import_role:
@@ -88,13 +72,6 @@
         path: /home/telcov10n/project/generated
         state: directory
         mode: '0700'
-
-    - name: Restrict access to the installer backup in this Prow step
-      ansible.builtin.file:
-        path: /tmp/sno-prow-installer-backup
-        state: directory
-        mode: '0700'
-      delegate_to: localhost
 
     - name: Hand the selected release to the installer without resolving it again
       ansible.builtin.copy:

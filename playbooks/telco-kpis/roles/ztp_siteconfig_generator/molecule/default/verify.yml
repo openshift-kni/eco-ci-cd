@@ -1,0 +1,181 @@
+---
+- name: Verify the generated branch
+  hosts: localhost
+  gather_facts: false
+
+  vars_files:
+    - vars-fixture.yml
+
+  vars:
+    mol_branch: molecule-generated
+    mol_out: ztp-site-configs
+    mol_git: "git --git-dir={{ mol_root }}/target.git"
+
+  tasks:
+    - name: List the generated tree
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", ls-tree, -r, --name-only, "{{ mol_branch }}"]
+      register: _tree
+      changed_when: false
+
+    - name: Assert the expected per-spoke files are present and no Jinja remains
+      ansible.builtin.assert:
+        that:
+          - "'{{ mol_out }}/5.1/node-a/baseline/acmpolicygenerator/version_5.1/kustomization.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/5.1/node-a/baseline/clusterinstance/version_5.1/kustomization.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/5.1/node-d/vm-x86/clusterinstance/version_5.1/node-d-v51.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/5.1/node-e/arm64/clusterinstance/version_5.1/node-e-v51.yaml' in _tree.stdout_lines"
+          - "'{{ mol_out }}/generation-metadata.yaml' in _tree.stdout_lines"
+          - _tree.stdout_lines | select('search', '\\.j2$') | list | length == 0
+          - _tree.stdout_lines | select('search', 'source-crs/reference-crs/SriovNetwork.yaml') | list | length == mol_spoke_profiles | length
+        fail_msg: "Generated tree is missing files or still contains .j2 sources"
+
+    - name: Read the generated ClusterInstances
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show,
+               "{{ mol_branch }}:{{ mol_out }}/{{ ocp_version }}/{{ item.spoke }}/{{ item.profile }}/clusterinstance/version_5.1/{{ item.spoke }}-v51.yaml"]
+      register: _ci
+      loop: "{{ mol_spoke_profiles }}"
+      loop_control:
+        label: "{{ item.spoke }}"
+      changed_when: false
+
+    - name: Assert labels, profile, capabilities and arch per spoke
+      ansible.builtin.assert:
+        that:
+          - (item.stdout | from_yaml).spec.clusterName == item.item.spoke
+          # cluster_hostname wins over hostname when present
+          - (item.stdout | from_yaml).spec.nodes[0].hostName
+            == spoke_vaults[item.item.spoke].master0.cluster_hostname | default(spoke_vaults[item.item.spoke].master0.hostname)
+          # flat root device hint fallbacks render into rootDeviceHints
+          - (spoke_vaults[item.item.spoke].master0.root_device_hint_device_name is not defined)
+            or ((item.stdout | from_yaml).spec.nodes[0].rootDeviceHints.deviceName
+                == spoke_vaults[item.item.spoke].master0.root_device_hint_device_name)
+          - (item.stdout | from_yaml).spec.clusterImageSetNameRef == ocp_version
+          - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster.sites == item.item.spoke
+          - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster['group-du-sno'] == ''
+          - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster['group-du-sno-' ~ item.item.profile] == ''
+          - (item.stdout | from_yaml).spec.extraLabels.ManagedCluster | dict2items
+            | selectattr('key', 'match', '^group-du-sno-(baseline|powersave|stdkernel|vm-x86|arm64)$') | list | length == 1
+          - (item.stdout | from_yaml).spec.cpuArchitecture == spoke_vaults[item.item.spoke].masters.arch
+          - (item.stdout | from_yaml).spec.nodes[0].cpuArchitecture == spoke_vaults[item.item.spoke].masters.arch
+          - "'ClusterAPI' in ((item.stdout | from_yaml).spec.installConfigOverrides | from_json).capabilities.additionalEnabledCapabilities"
+          - "'CompatibilityRequirements' in ((item.stdout | from_yaml).spec.installConfigOverrides | from_json).capabilities.additionalEnabledCapabilities"
+          - (spoke_vaults[item.item.spoke].masters.arch != 'aarch64')
+            or ((item.stdout | from_yaml).spec.nodes[0].extraAnnotations.InfraEnv['infraenv.agent-install.openshift.io/ironic-agent-image-override']
+                == spoke_vaults[item.item.spoke].master0.ironic_agent_image_override)
+        fail_msg: "ClusterInstance labels are wrong for {{ item.item.spoke }}"
+        quiet: true
+      loop: "{{ _ci.results }}"
+      loop_control:
+        label: "{{ item.item.spoke }}"
+
+    - name: Read the generated per-spoke policies
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show,
+               "{{ mol_branch }}:{{ mol_out }}/{{ ocp_version }}/{{ item.spoke }}/{{ item.profile }}/acmpolicygenerator/version_5.1/{{ item.spoke }}-v51.yaml"]
+      register: _pg
+      loop: "{{ mol_spoke_profiles }}"
+      loop_control:
+        label: "{{ item.spoke }}"
+      changed_when: false
+
+    - name: Assert each policy uses its spoke's PTP and SR-IOV interfaces
+      ansible.builtin.assert:
+        that:
+          - "('interface: ' ~ _m0.ptp_nic) in item.stdout"
+          - "('pfNames: [\"' ~ _fronthaul ~ '\"]') in item.stdout"
+        fail_msg: "Per-spoke policy has the wrong interfaces for {{ item.item.spoke }}"
+        quiet: true
+      vars:
+        _m0: "{{ spoke_vaults[item.item.spoke].master0 }}"
+        _fronthaul: "{{ _m0.sriov_nics.fronthaul if _m0.sriov_nics is defined else _m0.sriov_nics_fronthaul }}"
+      loop: "{{ _pg.results }}"
+      loop_control:
+        label: "{{ item.item.spoke }}"
+
+    - name: Read the top-level summary and each spoke metadata
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ item }}"]
+      register: _meta
+      loop:
+        - "{{ mol_out }}/generation-metadata.yaml"
+      changed_when: false
+
+    - name: Assert the summary metadata records every selection path
+      ansible.builtin.assert:
+        that:
+          - (_meta.results[0].stdout | from_yaml).ocp_version == ocp_version
+          - (_meta.results[0].stdout | from_yaml).target.path == mol_out
+          - (_meta.results[0].stdout | from_yaml).selections | length == mol_spoke_profiles | length
+          - item.path == mol_out ~ '/' ~ ocp_version ~ '/' ~ item.spoke ~ '/' ~ item.profile
+        quiet: true
+      loop: "{{ (_meta.results[0].stdout | from_yaml).selections }}"
+      loop_control:
+        label: "{{ item.spoke }}"
+
+    - name: Read each spoke metadata
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show,
+               "{{ mol_branch }}:{{ mol_out }}/{{ ocp_version }}/{{ item.spoke }}/{{ item.profile }}/generation-metadata.yaml"]
+      register: _spoke_meta
+      loop: "{{ mol_spoke_profiles }}"
+      loop_control:
+        label: "{{ item.spoke }}"
+      changed_when: false
+
+    - name: Assert each spoke metadata records its own path
+      ansible.builtin.assert:
+        that:
+          - (item.stdout | from_yaml).target.path == mol_out ~ '/' ~ ocp_version ~ '/' ~ item.item.spoke ~ '/' ~ item.item.profile
+          - (item.stdout | from_yaml).selections | length == 1
+          - (item.stdout | from_yaml).selections[0].spoke == item.item.spoke
+        quiet: true
+      loop: "{{ _spoke_meta.results }}"
+      loop_control:
+        label: "{{ item.item.spoke }}"
+
+    - name: Read the score profile policies and the per-spoke kustomizations
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ item }}"]
+      register: _profiles
+      loop:
+        - "{{ mol_out }}/5.1/node-d/vm-x86/acmpolicygenerator/version_5.1/ran-group-du-sno-vm-x86.yaml"
+        - "{{ mol_out }}/5.1/node-e/arm64/acmpolicygenerator/version_5.1/ran-group-du-sno-arm64.yaml"
+        - "{{ mol_out }}/5.1/node-a/baseline/clusterinstance/version_5.1/kustomization.yaml"
+        - "{{ mol_out }}/5.1/node-d/vm-x86/clusterinstance/version_5.1/kustomization.yaml"
+        - "{{ mol_out }}/5.1/node-e/arm64/clusterinstance/version_5.1/kustomization.yaml"
+      changed_when: false
+
+    - name: Assert the vm-x86 profile uses the VM NUMA/CPU shape
+      ansible.builtin.assert:
+        that:
+          - "'topologyPolicy: best-effort' in _profiles.results[0].stdout"
+          - "'isolated: 2-23' in _profiles.results[0].stdout"
+          - "'reserved: 0-1' in _profiles.results[0].stdout"
+          - "'count: 4' in _profiles.results[0].stdout"
+        quiet: true
+
+    - name: Assert the arm64 profile uses the aarch64 PerformanceProfile
+      ansible.builtin.assert:
+        that:
+          - "'node-tuning-operator/aarch64/PerformanceProfile-SetSelector.yaml' in _profiles.results[1].stdout"
+          - "'isolated: 4-71' in _profiles.results[1].stdout"
+          - "'topologyPolicy: none' in _profiles.results[1].stdout"
+          - "'enabled: false' in _profiles.results[1].stdout"
+        quiet: true
+
+    - name: Assert each spoke kustomization contains only its own entry and profile manifests
+      ansible.builtin.assert:
+        that:
+          - (_profiles.results[2].stdout | from_yaml).configMapGenerator | length == 1
+          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator | first)['namespace'] == 'node-a'
+          - ((_profiles.results[2].stdout | from_yaml).configMapGenerator | first)['files']
+            | select('search', '01-test.yaml') | list | length == 1
+          - (_profiles.results[3].stdout | from_yaml).configMapGenerator | length == 1
+          - ((_profiles.results[3].stdout | from_yaml).configMapGenerator | first)['namespace'] == 'node-d'
+          - ((_profiles.results[3].stdout | from_yaml).configMapGenerator | first)['files'] == ['extra-manifest/vm-only.yaml']
+          - (_profiles.results[4].stdout | from_yaml).configMapGenerator | length == 1
+          - ((_profiles.results[4].stdout | from_yaml).configMapGenerator | first)['namespace'] == 'node-e'
+          - ((_profiles.results[4].stdout | from_yaml).configMapGenerator | first)['files'] == ['extra-manifest/arm-only.yaml']
+        quiet: true

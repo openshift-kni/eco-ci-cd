@@ -1,0 +1,79 @@
+---
+- name: Check whether the target branch already exists
+  ansible.builtin.command:
+    argv: [git, ls-remote, --heads, "{{ ztp_target_auth_url }}", "{{ target_git_branch }}"]
+  register: _ztp_branch
+  changed_when: false
+  environment:
+    GIT_SSL_NO_VERIFY: "{{ (not ztp_git_ssl_verify) | ternary('true', 'false') }}"
+  no_log: true
+
+- name: Refuse to overwrite an existing branch unless allowed
+  ansible.builtin.fail:
+    msg: >-
+      Branch {{ target_git_branch }} already exists in {{ target_repo_url }}.
+      Re-run with overwrite_branch=true or pick another branch name.
+  when:
+    - _ztp_branch.stdout | trim | length > 0
+    - not ztp_overwrite_branch
+
+- name: Initialise the output repository
+  ansible.builtin.command:
+    argv: [git, init, -b, "{{ target_git_branch }}"]
+    chdir: "{{ ztp_staging }}"
+  changed_when: false
+
+- name: Configure the git identity
+  ansible.builtin.command:
+    argv: [git, config, "{{ item.key }}", "{{ item.value }}"]
+    chdir: "{{ ztp_staging }}"
+  loop:
+    - { key: user.name, value: "{{ ztp_git_user_name }}" }
+    - { key: user.email, value: "{{ ztp_git_user_email }}" }
+  loop_control:
+    label: "{{ item.key }}"
+  changed_when: false
+
+- name: Stage the generated files
+  ansible.builtin.command:
+    argv: [git, add, -A]
+    chdir: "{{ ztp_staging }}"
+  changed_when: true
+
+- name: Commit the generated config
+  ansible.builtin.command:
+    argv:
+      - git
+      - commit
+      - -m
+      - "Generate ZTP site configs for OCP {{ ocp_version }} ({{ ztp_spokes | join(', ') }}:{{
+         spoke_profiles | map(attribute='profile') | join(',') }})"
+    chdir: "{{ ztp_staging }}"
+  changed_when: true
+
+- name: Push the generated branch
+  ansible.builtin.command:
+    argv: "{{ ['git', 'push', ztp_target_auth_url, 'HEAD:refs/heads/' ~ target_git_branch]
+              + (['--force'] if ztp_overwrite_branch else []) }}"
+    chdir: "{{ ztp_staging }}"
+  environment:
+    GIT_SSL_NO_VERIFY: "{{ (not ztp_git_ssl_verify) | ternary('true', 'false') }}"
+  changed_when: true
+  no_log: true
+
+- name: Report the generated branch
+  ansible.builtin.debug:
+    msg:
+      - "Generated branch: {{ target_repo_url }} @ {{ target_git_branch }}"
+      - "Spokes: {{ spoke_profiles | map(attribute='spoke') | join(', ') }}"
+      - "Profiles: {{ spoke_profiles | map(attribute='profile') | join(', ') }}"
+
+- name: Report the per-spoke deploy paths
+  ansible.builtin.debug:
+    msg: >-
+      {{ item.spoke }} ({{ item.profile }}):
+      ZTP_CLUSTERS_PATH={{ item.output_path }}/clusterinstance
+      ZTP_POLICIES_PATH={{ item.output_path }}/acmpolicygenerator
+  loop: "{{ ztp_selections }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"

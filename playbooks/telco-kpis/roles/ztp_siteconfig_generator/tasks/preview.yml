@@ -1,0 +1,34 @@
+---
+- name: Remove any previous preview
+  ansible.builtin.file:
+    path: "{{ ztp_artifact_dir }}/ztp-siteconfig-preview"
+    state: absent
+
+- name: Create the preview directory
+  ansible.builtin.file:
+    path: "{{ ztp_artifact_dir }}/ztp-siteconfig-preview"
+    state: directory
+    mode: '0755'
+
+- name: Copy the rendered tree to the preview directory
+  ansible.builtin.copy:
+    src: "{{ ztp_staging }}/"
+    dest: "{{ ztp_artifact_dir }}/ztp-siteconfig-preview/"
+    remote_src: true
+    mode: preserve
+
+- name: List the preview files
+  ansible.builtin.find:
+    paths: "{{ ztp_artifact_dir }}/ztp-siteconfig-preview"
+    patterns: '*'
+    recurse: true
+    file_type: file
+  register: _ztp_preview
+
+- name: Report the dry-run result
+  ansible.builtin.debug:
+    msg:
+      - "DRY RUN — nothing pushed."
+      - "Preview: {{ ztp_artifact_dir }}/ztp-siteconfig-preview"
+      - "Files: {{ _ztp_preview.files | length }}"
+      - "{{ _ztp_preview.files | map(attribute='path') | map('basename') | list }}"

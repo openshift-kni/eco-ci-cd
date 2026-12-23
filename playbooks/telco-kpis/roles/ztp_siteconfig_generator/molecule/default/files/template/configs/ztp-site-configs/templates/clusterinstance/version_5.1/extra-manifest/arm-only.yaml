@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: arm-only
+  namespace: arm-only
+data:
+  purpose: arm64-profile-fixture

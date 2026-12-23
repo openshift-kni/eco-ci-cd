@@ -1,0 +1,30 @@
+---
+- name: Validate each spoke's output tree
+  ansible.builtin.include_tasks: validate-output-spoke.yml
+  loop: "{{ ztp_selections }}"
+  loop_control:
+    loop_var: ztp_sel
+    label: "{{ ztp_sel.spoke }}:{{ ztp_sel.profile }}"
+
+- name: Assert the top-level generation summary lists every spoke
+  ansible.builtin.assert:
+    that:
+      - (lookup('file', ztp_out_root ~ '/generation-metadata.yaml') | from_yaml).selections | length == ztp_selections | length
+      - (lookup('file', ztp_out_root ~ '/generation-metadata.yaml') | from_yaml).selections
+        | map(attribute='path') | sort == ztp_selections | map(attribute='output_path') | sort
+    fail_msg: "The top-level generation-metadata.yaml does not match the selected spokes"
+    quiet: true
+
+- name: Find Jinja sources in the output
+  ansible.builtin.find:
+    paths: "{{ ztp_out_root }}"
+    patterns: '*.j2'
+    recurse: true
+  register: _ztp_j2
+
+- name: Fail when Jinja sources remain
+  ansible.builtin.assert:
+    that:
+      - _ztp_j2.files | length == 0
+    fail_msg: "Rendered output still contains .j2 files"
+    quiet: true

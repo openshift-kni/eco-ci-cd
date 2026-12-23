@@ -1,0 +1,27 @@
+---
+# Render concrete ZTP site configs from the shared template branch for one or
+# more spokes and publish them as a new branch.
+#
+# Inputs (extra vars):
+#   ocp_version         e.g. "5.1"
+#   spoke_profiles      [{spoke: node-a, profile: baseline}, ...]
+#   spoke_vaults        {spoke: {master0: {...}, masters: {...}, nodes: {...}}}
+#   spoke_dns           {spoke: "<hub bastion IP used as DNS>"}
+#   ssh_public_key      node SSH key from ansible/ansible_group_all
+#   template_repo_url, template_repo_branch, template_repo_path
+#   target_repo_url, target_git_branch, target_repo_path (default
+#   ztp-site-configs; empty writes the tree at the branch root)
+#   git_repo_token      GitLab token (HTTPS oauth2)
+#   dry_run, overwrite_branch, artifact_dir (optional)
+#
+# The spoke_vaults/spoke_dns maps are assembled by the Jenkins job (one
+# getVaults() per spoke because the vault tooling writes basenames). The
+# playbook runs on the controller inside the eco-ci-cd container and does not
+# need the vault volume.
+
+- name: Generate concrete ZTP site configs from the template branch
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  roles:
+    - role: ztp_siteconfig_generator

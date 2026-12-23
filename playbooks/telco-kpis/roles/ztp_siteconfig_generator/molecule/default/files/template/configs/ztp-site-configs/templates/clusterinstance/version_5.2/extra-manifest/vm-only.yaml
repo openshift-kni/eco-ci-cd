@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vm-only
+  namespace: vm-only
+data:
+  purpose: vm-x86-profile-fixture

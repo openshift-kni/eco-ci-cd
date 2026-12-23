@@ -1,0 +1,2 @@
+extra-manifest/arm-only.yaml
+extra-manifest/99-disable-image-sig-validation.yaml

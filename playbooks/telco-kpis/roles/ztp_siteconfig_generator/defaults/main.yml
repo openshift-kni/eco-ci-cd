@@ -1,0 +1,31 @@
+---
+# Render concrete ZTP site configs from the shared template branch and publish
+# them as a new branch.
+
+ztp_supported_versions: ["4.22", "5.0", "5.1", "5.2"]
+# A profile is "platform + tuning". Profiles are selected once per spoke and
+# map to exactly one group-du-sno-<profile> label.
+ztp_profiles: ["baseline", "powersave", "stdkernel", "vm-x86", "arm64"]
+ztp_baremetal_x86_profiles: ["baseline", "powersave", "stdkernel"]
+# Extra-manifest list class per profile: the file list baked into the spoke's
+# extra-manifests-cm (manifest-files*.txt in the version tree).
+ztp_profile_manifest_class:
+  vm-x86: vm
+  arm64: arm64
+ztp_template_repo_path: "configs/ztp-site-configs/templates"
+# Subdirectory in the target repository where the generated tree is written.
+# Empty means the branch root.
+ztp_target_repo_path: "{{ target_repo_path | default('ztp-site-configs') }}"
+
+ztp_work_root: "/tmp/ztp-siteconfig-gen-{{ ansible_date_time.epoch | default('run') }}"
+ztp_git_user_name: "ZTP siteconfig generator"
+ztp_git_user_email: "ztp-siteconfig-automation@example.com"
+
+# The internal GitLab uses a corporate CA the eco-ci-cd image does not
+# trust; other telco-kpis playbooks disable verification for it too.
+ztp_git_ssl_verify: "{{ git_ssl_verify | default(false) | bool }}"
+
+ztp_dry_run: "{{ dry_run | default(false) | bool }}"
+ztp_git_token: "{{ git_repo_token | default('') }}"
+ztp_overwrite_branch: "{{ overwrite_branch | default(false) | bool }}"
+ztp_artifact_dir: "{{ artifact_dir | default('/artifacts') }}"

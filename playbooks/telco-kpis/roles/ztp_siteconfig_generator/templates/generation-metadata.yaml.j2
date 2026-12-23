@@ -1,0 +1,22 @@
+---
+generated_at: "{{ ansible_date_time.iso8601 }}"
+generator: ztp-siteconfig-generator
+ocp_version: "{{ ocp_version }}"
+template:
+  repo: "{{ template_repo_url }}"
+  branch: "{{ template_repo_branch }}"
+  path: "{{ ztp_template_path }}"
+  commit: "{{ ztp_template_commit }}"
+target:
+  repo: "{{ target_repo_url }}"
+  branch: "{{ target_git_branch }}"
+  path: "{{ ztp_metadata_target_path | default(ztp_target_path) if (ztp_metadata_target_path | default(ztp_target_path)) | length > 0 else '.' }}"
+selections:
+{% for selection in (ztp_metadata_selections | default(spoke_profiles)) | sort(attribute='spoke') %}
+  - spoke: "{{ selection.spoke }}"
+    profile: "{{ selection.profile }}"
+    dns_server: "{{ spoke_dns[selection.spoke] }}"
+{% if selection.output_path is defined %}
+    path: "{{ selection.output_path }}"
+{% endif %}
+{% endfor %}

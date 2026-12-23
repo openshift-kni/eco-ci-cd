@@ -1,0 +1,194 @@
+---
+# Synthetic fixtures only — no real infrastructure details.
+mol_root: /tmp/molecule-ztp-siteconfig
+
+mol_masters:
+  base_domain: example.com
+  cluster_network_cidr: 10.128.0.0/14
+  cluster_network_host_prefix: "23"
+  machine_network_cidr: 192.0.2.0/24
+  service_network_cidr: 172.30.0.0/16
+  default_gateway: 192.0.2.254
+  cpu_partitioning_mode: AllNodes
+  network_type: OVNKubernetes
+  arch: x86_64
+  vendor: Example
+  model: TEST
+
+# KVM virtual master: same arch, different platform marker.
+mol_masters_vm:
+  base_domain: example.com
+  cluster_network_cidr: 10.128.0.0/14
+  cluster_network_host_prefix: "23"
+  machine_network_cidr: 192.0.2.0/24
+  service_network_cidr: 172.30.0.0/16
+  default_gateway: 192.0.2.254
+  cpu_partitioning_mode: AllNodes
+  network_type: OVNKubernetes
+  arch: x86_64
+  vendor: KVM
+  model: VM
+
+# Grace-Hopper-style aarch64 node.
+mol_masters_arm:
+  base_domain: example.com
+  cluster_network_cidr: 10.128.0.0/14
+  cluster_network_host_prefix: "23"
+  machine_network_cidr: 192.0.2.0/24
+  service_network_cidr: 172.30.0.0/16
+  default_gateway: 192.0.2.254
+  cpu_partitioning_mode: AllNodes
+  network_type: OVNKubernetes
+  arch: aarch64
+  vendor: Example
+  model: ARM64
+
+mol_nodes:
+  ntp_servers: 192.0.2.123,192.0.2.124
+
+mol_master0_node_a:
+  hostname: node-a.example.com
+  cluster_hostname: node-a.clusters.example.com
+  root_device_hint_device_name: /dev/disk/by-path/pci-0000:41:00.0-nvme-1
+  ansible_host: 192.0.2.11
+  bmc_address: redfish-virtualmedia+https://bmc-node-a.example.com/redfish/v1/Systems/System.Embedded.1
+  boot_mac_address: "02:00:00:00:01:01"
+  ptp_nic: ens2f3np3
+  sriov_nics:
+    fronthaul: ens3f0np0
+    midhaul: ens3f1np1
+  sriov_device_id: "1593"
+  sriov_vendor: "8086"
+  ens2f0np0_mac: "02:00:00:00:01:01"
+  ens2f1np1_mac: "02:00:00:00:01:02"
+  ens2f2np2_mac: "02:00:00:00:01:03"
+  ens2f3np3_mac: "02:00:00:00:01:04"
+  ens3f0np0_mac: "02:00:00:00:01:05"
+  ens3f1np1_mac: "02:00:00:00:01:06"
+  ens3f2np2_mac: "02:00:00:00:01:07"
+  ens3f3np3_mac: "02:00:00:00:01:08"
+
+mol_master0_node_b:
+  hostname: node-b.example.com
+  ansible_host: 192.0.2.12
+  bmc_address: redfish-virtualmedia+https://bmc-node-b.example.com/redfish/v1/Systems/System.Embedded.1
+  boot_mac_address: "02:00:00:00:02:01"
+  ptp_nic: ens1f3np3
+  sriov_nics_fronthaul: ens3f0np0
+  sriov_nics_midhaul: ens3f1np1
+  sriov_device_id: "1593"
+  sriov_vendor: "8086"
+  disabled_nics: "ens1f1np1,ens1f2np2,ens2f0np0,ens2f1np1,ens2f2np2,ens2f3np3,ens3f2np2,ens3f3np3"
+  ens1f0np0_mac: "02:00:00:00:02:01"
+  ens1f1np1_mac: "02:00:00:00:02:02"
+  ens1f2np2_mac: "02:00:00:00:02:03"
+  ens1f3np3_mac: "02:00:00:00:02:04"
+  ens2f0np0_mac: "02:00:00:00:02:05"
+  ens2f1np1_mac: "02:00:00:00:02:06"
+  ens2f2np2_mac: "02:00:00:00:02:07"
+  ens2f3np3_mac: "02:00:00:00:02:08"
+  ens3f0np0_mac: "02:00:00:00:02:09"
+  ens3f1np1_mac: "02:00:00:00:02:0a"
+  ens3f2np2_mac: "02:00:00:00:02:0b"
+  ens3f3np3_mac: "02:00:00:00:02:0c"
+
+mol_master0_node_c:
+  hostname: node-c.example.com
+  ansible_host: 192.0.2.13
+  bmc_address: redfish-virtualmedia+https://bmc-node-c.example.com/redfish/v1/Systems/System.Embedded.1
+  boot_mac_address: "02:00:00:00:03:01"
+  ptp_nic: ens2f3np3
+  sriov_nics:
+    fronthaul: ens3f0np0
+    midhaul: ens3f1np1
+  sriov_device_id: "1593"
+  sriov_vendor: "8086"
+  ens2f0np0_mac: "02:00:00:00:03:01"
+  ens2f1np1_mac: "02:00:00:00:03:02"
+  ens2f2np2_mac: "02:00:00:00:03:03"
+  ens2f3np3_mac: "02:00:00:00:03:04"
+  ens3f0np0_mac: "02:00:00:00:03:05"
+  ens3f1np1_mac: "02:00:00:00:03:06"
+  ens3f2np2_mac: "02:00:00:00:03:07"
+  ens3f3np3_mac: "02:00:00:00:03:08"
+
+# KVM VM: virtio-style interface names.
+mol_master0_node_d:
+  hostname: node-d.example.com
+  ansible_host: 192.0.2.14
+  bmc_address: redfish-virtualmedia+https://bmc-node-d.example.com/redfish/v1/Systems/System.Embedded.1
+  boot_mac_address: "02:00:00:00:04:01"
+  ptp_nic: enp2s0
+  sriov_nics:
+    fronthaul: enp3s0
+    midhaul: enp4s0
+  enp1s0_mac: "02:00:00:00:04:01"
+  enp2s0_mac: "02:00:00:00:04:02"
+  enp3s0_mac: "02:00:00:00:04:03"
+  enp4s0_mac: "02:00:00:00:04:04"
+
+# aarch64 bare metal: needs the arm64 Ironic agent on an amd64 hub.
+mol_master0_node_e:
+  hostname: node-e.example.com
+  ansible_host: 192.0.2.15
+  bmc_address: redfish-virtualmedia+https://bmc-node-e.example.com/redfish/v1/Systems/System.Embedded.1
+  boot_mac_address: "02:00:00:00:05:01"
+  ptp_nic: enp1s0f0np0
+  sriov_nics:
+    fronthaul: enP2s2f0np0
+    midhaul: enP2s2f1np1
+  ironic_agent_image_override: quay.io/example/arm64-ironic-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  enp1s0f0np0_mac: "02:00:00:00:05:01"
+  enP2s2f0np0_mac: "02:00:00:00:05:02"
+  enP2s2f1np1_mac: "02:00:00:00:05:03"
+
+mol_spoke_profiles:
+  - { spoke: node-a, profile: baseline }
+  - { spoke: node-b, profile: powersave }
+  - { spoke: node-c, profile: stdkernel }
+  - { spoke: node-d, profile: vm-x86 }
+  - { spoke: node-e, profile: arm64 }
+
+mol_spoke_vaults:
+  node-a:
+    master0: "{{ mol_master0_node_a }}"
+    masters: "{{ mol_masters }}"
+    nodes: "{{ mol_nodes }}"
+  node-b:
+    master0: "{{ mol_master0_node_b }}"
+    masters: "{{ mol_masters }}"
+    nodes: "{{ mol_nodes }}"
+  node-c:
+    master0: "{{ mol_master0_node_c }}"
+    masters: "{{ mol_masters }}"
+    nodes: "{{ mol_nodes }}"
+  node-d:
+    master0: "{{ mol_master0_node_d }}"
+    masters: "{{ mol_masters_vm }}"
+    nodes: "{{ mol_nodes }}"
+  node-e:
+    master0: "{{ mol_master0_node_e }}"
+    masters: "{{ mol_masters_arm }}"
+    nodes: "{{ mol_nodes }}"
+
+mol_spoke_dns:
+  node-a: 192.0.2.53
+  node-b: 192.0.2.54
+  node-c: 192.0.2.55
+  node-d: 192.0.2.56
+  node-e: 192.0.2.57
+
+ssh_public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleKeyForTestsOnly test@example.com
+
+ocp_version: "5.1"
+spoke_profiles: "{{ mol_spoke_profiles }}"
+spoke_vaults: "{{ mol_spoke_vaults }}"
+spoke_dns: "{{ mol_spoke_dns }}"
+template_repo_url: "file://{{ mol_root }}/template-src"
+template_repo_branch: ztp-site-configs-templates
+template_repo_path: configs/ztp-site-configs/templates
+target_repo_url: "file://{{ mol_root }}/target.git"
+target_repo_path: ztp-site-configs
+git_repo_token: ""
+overwrite_branch: true
+artifact_dir: "{{ mol_root }}/artifacts"

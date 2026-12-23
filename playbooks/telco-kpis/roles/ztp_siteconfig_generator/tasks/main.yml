@@ -1,0 +1,30 @@
+---
+- name: Normalize the Vault data
+  ansible.builtin.import_tasks: normalize-vaults.yml
+  when:
+    - spoke_vaults is defined
+    - spoke_profiles is defined
+
+- name: Validate inputs
+  ansible.builtin.import_tasks: validate-inputs.yml
+
+- name: Render, validate and publish
+  block:
+    - name: Render the template
+      ansible.builtin.import_tasks: render.yml
+
+    - name: Validate the rendered output
+      ansible.builtin.import_tasks: validate-output.yml
+
+    - name: Publish the generated branch
+      ansible.builtin.import_tasks: publish.yml
+      when: not ztp_dry_run
+
+    - name: Archive a preview
+      ansible.builtin.import_tasks: preview.yml
+      when: ztp_dry_run
+  always:
+    - name: Remove the temporary work directory
+      ansible.builtin.file:
+        path: "{{ ztp_work_root }}"
+        state: absent

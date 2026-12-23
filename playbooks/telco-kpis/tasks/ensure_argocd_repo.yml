@@ -1,0 +1,67 @@
+---
+# Ensure the hub's ArgoCD can read the generated ZTP repository.
+#
+# When no ArgoCD repository/repo-creds secret covers ztp_git_repo_url, create a
+# repository secret from git_repo_token. Only trusted Git hosts are allowed so a
+# user-supplied repository URL cannot exfiltrate the token.
+- name: Restrict the automatic ArgoCD credential to trusted Git hosts
+  ansible.builtin.assert:
+    that:
+      - (ztp_git_repo_url.split('/')[2]) in (argocd_git_token_hosts | default(['gitlab.cee.redhat.com'], true))
+    fail_msg: >-
+      Refusing to store git_repo_token for {{ ztp_git_repo_url }}. Add its host
+      ({{ ztp_git_repo_url.split('/')[2] }}) to argocd_git_token_hosts if this is intended.
+    quiet: true
+
+- name: List the existing ArgoCD repository secrets
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig }}"
+    api_version: v1
+    kind: Secret
+    namespace: "{{ openshift_gitops_namespace | default('openshift-gitops') }}"
+    label_selectors:
+      - "argocd.argoproj.io/secret-type in (repository,repo-creds)"
+  register: _argocd_repo_secrets
+  no_log: true
+
+- name: Compute the configured repository URLs and the target host
+  ansible.builtin.set_fact:
+    _argocd_repo_urls: >-
+      {{ _argocd_repo_secrets.resources | default([])
+         | selectattr('data.url', 'defined')
+         | map(attribute='data.url') | map('b64decode')
+         | map('regex_replace', '/+$', '') | list }}
+    _argocd_repo_url: "{{ ztp_git_repo_url | regex_replace('/+$', '') }}"
+    _argocd_repo_host: "{{ ztp_git_repo_url.split('/')[2] }}"
+
+- name: Check whether the repository or its host already has a credential
+  ansible.builtin.set_fact:
+    _argocd_repo_covered: >-
+      {{ (_argocd_repo_url in _argocd_repo_urls)
+         or (('https://' ~ _argocd_repo_host) in _argocd_repo_urls) }}
+
+- name: Create the ArgoCD repository credential
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "ztp-git-{{ _argocd_repo_host | regex_replace('[^A-Za-z0-9]+', '-') | lower }}"
+        namespace: "{{ openshift_gitops_namespace | default('openshift-gitops') }}"
+        labels:
+          argocd.argoproj.io/secret-type: repository
+      stringData:
+        type: git
+        url: "{{ ztp_git_repo_url }}"
+        username: "{{ argocd_git_username | default('oauth2') }}"
+        password: "{{ git_repo_token }}"
+  no_log: true
+  when: not (_argocd_repo_covered | bool)
+
+- name: Report the ArgoCD credential state
+  ansible.builtin.debug:
+    msg: >-
+      ArgoCD credential for {{ ztp_git_repo_url }}:
+      {{ 'already configured' if _argocd_repo_covered | bool else 'created' }}

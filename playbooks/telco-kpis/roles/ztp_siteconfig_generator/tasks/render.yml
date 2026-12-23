@@ -1,0 +1,87 @@
+---
+- name: Derive authenticated HTTPS URLs (or keep local paths)
+  ansible.builtin.set_fact:
+    ztp_template_auth_url: >-
+      {{ template_repo_url if template_repo_url is match('^file://|^/')
+         else 'https://oauth2:' ~ ztp_git_token ~ '@' ~
+              (template_repo_url | regex_replace('^https?://', '')
+               | regex_replace('^git@', '') | regex_replace(':', '/')) }}
+    ztp_target_auth_url: >-
+      {{ target_repo_url if target_repo_url is match('^file://|^/')
+         else 'https://oauth2:' ~ ztp_git_token ~ '@' ~
+              (target_repo_url | regex_replace('^https?://', '')
+               | regex_replace('^git@', '') | regex_replace(':', '/')) }}
+  no_log: true
+
+- name: Create the work directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0700'
+  loop:
+    - "{{ ztp_work_root }}"
+    - "{{ ztp_staging }}"
+    - "{{ ztp_out_root }}"
+
+- name: Clone the template branch
+  ansible.builtin.git:
+    repo: "{{ ztp_template_auth_url }}"
+    dest: "{{ ztp_repo }}"
+    version: "{{ template_repo_branch }}"
+    depth: 1
+    single_branch: true
+  no_log: "{{ ansible_verbosity < 3 }}"
+
+- name: Record the template commit
+  ansible.builtin.command:
+    argv: [git, rev-parse, HEAD]
+    chdir: "{{ ztp_repo }}"
+  register: _ztp_template_commit
+  changed_when: false
+
+- name: Assert the requested version exists in the template
+  ansible.builtin.stat:
+    path: "{{ ztp_repo }}/{{ ztp_template_path }}/clusterinstance/{{ ztp_version_dir }}"
+  register: _ztp_version_dir
+
+- name: Fail when the template has no directory for the version
+  ansible.builtin.assert:
+    that:
+      - _ztp_version_dir.stat.isdir | default(false)
+    fail_msg: >-
+      Template branch {{ template_repo_branch }} has no
+      {{ ztp_template_path }}/clusterinstance/{{ ztp_version_dir }}.
+      Add the version tree or choose another OCP version.
+    quiet: true
+
+- name: Render each selected spoke into its own output tree
+  ansible.builtin.include_tasks: render-spoke.yml
+  loop: "{{ ztp_selections }}"
+  loop_control:
+    loop_var: ztp_sel
+    label: "{{ ztp_sel.spoke }}:{{ ztp_sel.profile }}"
+
+- name: Find leftover Jinja sources
+  ansible.builtin.find:
+    paths: "{{ ztp_out_root }}"
+    patterns: '*.j2'
+    recurse: true
+  register: _ztp_leftover_j2
+
+- name: Remove leftover Jinja sources from the output
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ _ztp_leftover_j2.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+- name: Write the generation summary metadata
+  ansible.builtin.template:
+    src: generation-metadata.yaml.j2
+    dest: "{{ ztp_out_root }}/generation-metadata.yaml"
+    mode: '0644'
+  vars:
+    ztp_template_commit: "{{ _ztp_template_commit.stdout | trim }}"
+    ztp_metadata_selections: "{{ ztp_selections }}"
+    ztp_metadata_target_path: "{{ ztp_target_path }}"

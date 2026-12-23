@@ -1,0 +1,23 @@
+---
+# Complete molecule test — prepare, converge, verify, dry-run and negative cases.
+# Usage: ansible-playbook -i localhost, -c local molecule/default/test.yml
+- name: Prepare the offline repositories
+  ansible.builtin.import_playbook: prepare.yml
+
+- name: Converge
+  ansible.builtin.import_playbook: converge.yml
+
+- name: Verify
+  ansible.builtin.import_playbook: verify.yml
+
+- name: OCP 4.22 regression (capability gate, pre-npN NIC names)
+  ansible.builtin.import_playbook: test-v422.yml
+
+- name: OCP 5.2 regression (sig-validation manifest, capability gate)
+  ansible.builtin.import_playbook: test-v5.2.yml
+
+- name: Dry run
+  ansible.builtin.import_playbook: test-dry-run.yml
+
+- name: Negative cases
+  ansible.builtin.import_playbook: test-negative.yml

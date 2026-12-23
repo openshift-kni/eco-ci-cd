@@ -1,0 +1,5 @@
+apiVersion: policy.open-cluster-management.io/v1
+kind: PolicyGenerator
+metadata:
+  name: ran-common
+policies: []

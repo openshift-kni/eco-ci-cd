@@ -1,0 +1,195 @@
+---
+- name: Assert the required generation inputs are present
+  ansible.builtin.assert:
+    that:
+      - ocp_version is defined
+      - ocp_version in ztp_supported_versions
+      - spoke_profiles is defined
+      - spoke_profiles is sequence
+      - spoke_profiles | length > 0
+      - (spoke_profiles | first) is mapping
+      - spoke_vaults is defined
+      - spoke_vaults is mapping
+      - template_repo_url is defined and template_repo_url | length > 0
+      - template_repo_branch is defined and template_repo_branch | length > 0
+      - target_repo_url is defined and target_repo_url | length > 0
+      - target_git_branch is defined and target_git_branch | length > 0
+      - (template_repo_url is match('^file://|^/')) and (target_repo_url is match('^file://|^/'))
+        or ztp_git_token | length > 0
+      - spoke_dns is defined and spoke_dns is mapping
+    fail_msg: >-
+      Invalid generation inputs. Required: ocp_version, spoke_profiles
+      ([{spoke, profile}]), spoke_vaults, spoke_dns, template_repo_url,
+      template_repo_branch, target_repo_url, target_git_branch and git_repo_token.
+    quiet: true
+
+- name: Derive version and path facts
+  ansible.builtin.set_fact:
+    ztp_spokes: "{{ spoke_profiles | map(attribute='spoke') | list }}"
+    ztp_version_dir: "version_{{ ocp_version }}"
+    ztp_short_version: "v{{ ocp_version | replace('.', '') }}"
+    ztp_template_path: "{{ template_repo_path | default(ztp_template_repo_path) }}"
+    ztp_target_path: "{{ ztp_target_repo_path | regex_replace('^/+', '') | regex_replace('/+$', '') }}"
+    ztp_nic_names_np: "{{ ocp_version is version('5.0', '>=') }}"
+    ztp_repo: "{{ ztp_work_root }}/repo"
+    ztp_staging: "{{ ztp_work_root }}/staging"
+
+# The generated tree lives under TARGET_GIT_PATH in the target branch. Kept in
+# a separate task: values in one set_fact are evaluated before the facts are set.
+- name: Derive the output root under the target path
+  ansible.builtin.set_fact:
+    ztp_out_root: >-
+      {{ ztp_staging if ztp_target_path | length == 0
+         else ztp_staging ~ '/' ~ ztp_target_path }}
+
+- name: Assert the target path is a safe relative path
+  ansible.builtin.assert:
+    that:
+      - ztp_target_path | length == 0
+        or ztp_target_path is match('^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$')
+      - "'..' not in ztp_target_path.split('/')"
+    fail_msg: >-
+      Invalid target path '{{ ztp_target_repo_path }}'. Use a relative path
+      inside the target repository (for example ztp-site-configs); an empty
+      value writes the tree at the branch root.
+    quiet: true
+
+- name: Assert each selection has a valid profile and appears once
+  ansible.builtin.assert:
+    that:
+      - item.profile in ztp_profiles
+      - ztp_spokes | unique | length == ztp_spokes | length
+    fail_msg: >-
+      Invalid selection {{ item }}: profile must be one of {{ ztp_profiles }}
+      and each spoke may appear only once per run.
+    quiet: true
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"
+
+- name: Assert each spoke has vault data and the required keys
+  ansible.builtin.assert:
+    that:
+      - _ztp_normalized_vaults[item] is defined
+      - _ztp_normalized_vaults[item].master0 is mapping
+      - _ztp_normalized_vaults[item].masters is mapping
+      - _ztp_normalized_vaults[item].nodes is mapping
+      - _ztp_normalized_vaults[item].master0.hostname is defined
+      - _ztp_normalized_vaults[item].master0.ansible_host is defined
+      - _ztp_normalized_vaults[item].master0.bmc_address is defined
+      - _ztp_normalized_vaults[item].master0.boot_mac_address is defined
+      - _ztp_normalized_vaults[item].master0.ptp_nic is defined
+      - _ztp_normalized_vaults[item].master0.sriov_nics is mapping
+      - _ztp_normalized_vaults[item].master0.sriov_nics | length > 0
+      - _ztp_normalized_vaults[item].masters.base_domain is defined
+      - _ztp_normalized_vaults[item].masters.cluster_network_cidr is defined
+      - _ztp_normalized_vaults[item].masters.cluster_network_host_prefix is defined
+      - _ztp_normalized_vaults[item].masters.machine_network_cidr is defined
+      - _ztp_normalized_vaults[item].masters.service_network_cidr is defined
+      - _ztp_normalized_vaults[item].masters.default_gateway is defined
+      - _ztp_normalized_vaults[item].masters.cpu_partitioning_mode is defined
+      - _ztp_normalized_vaults[item].masters.network_type is defined
+      - _ztp_normalized_vaults[item].masters.arch is defined
+      - _ztp_normalized_vaults[item].masters.arch in ['x86_64', 'aarch64']
+      - (_ztp_normalized_vaults[item].masters.ssh_public_key | default('')) | length > 0
+        or (ssh_public_key | default('')) | length > 0
+      - _ztp_normalized_vaults[item].nodes.ntp_servers is defined
+      - spoke_dns[item] is defined
+    fail_msg: >-
+      Spoke {{ item }} is missing required Vault keys. See the site config
+      templates README for the expected Vault schema.
+    quiet: true
+  loop: "{{ ztp_spokes }}"
+
+- name: Assert the interfaces have a MAC key and the boot NIC is identifiable
+  ansible.builtin.assert:
+    that:
+      - (_ztp_normalized_vaults[item].master0.sriov_nics.values() | list + [_ztp_normalized_vaults[item].master0.ptp_nic])
+        | map('regex_replace', '$', '_mac')
+        | difference(_ztp_normalized_vaults[item].master0.keys() | list)
+        | length == 0
+      - (_ztp_normalized_vaults[item].master0.disabled_nics | default([]))
+        | map('regex_replace', '$', '_mac')
+        | difference(_ztp_normalized_vaults[item].master0.keys() | list)
+        | length == 0
+      - (_ztp_normalized_vaults[item].master0.boot_mac_address | lower) in
+        (_ztp_normalized_vaults[item].master0 | dict2items | selectattr('key', 'search', '_mac$')
+         | map(attribute='value') | map('lower') | list)
+    fail_msg: >-
+      Spoke {{ item }}: every interface in ptp_nic/sriov_nics/disabled_nics
+      needs an <iface>_mac Vault key, and some <iface>_mac must match
+      boot_mac_address.
+    quiet: true
+  loop: "{{ ztp_spokes }}"
+
+# A profile is "platform + tuning", so the profile must match the spoke's
+# Vault arch/model. This is what keeps a bare-metal profile off a KVM VM (and
+# vice versa) instead of silently applying invalid CPU ranges and NUMA policy.
+- name: Classify each spoke's platform
+  ansible.builtin.set_fact:
+    _ztp_platforms: "{{ _ztp_platforms | default({}) }}"
+
+- name: Build the platform classification per spoke
+  ansible.builtin.set_fact:
+    _ztp_platforms: >-
+      {{ _ztp_platforms | combine({ item.spoke: {
+           'arch': _ztp_normalized_vaults[item.spoke].masters.arch,
+           'is_vm': (((_ztp_normalized_vaults[item.spoke].masters.model | default('') | lower)
+                      in ['vm', 'virtual', 'kvm'])
+                     or ((_ztp_normalized_vaults[item.spoke].masters.vendor | default('') | lower)
+                      in ['kvm', 'qemu'])) } }) }}
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}"
+
+- name: Assert the selected profile matches the spoke platform
+  ansible.builtin.assert:
+    that:
+      - (item.profile not in ztp_baremetal_x86_profiles)
+        or (_ztp_platforms[item.spoke].arch == 'x86_64' and not _ztp_platforms[item.spoke].is_vm)
+      - (item.profile != 'vm-x86')
+        or (_ztp_platforms[item.spoke].arch == 'x86_64' and _ztp_platforms[item.spoke].is_vm)
+      - (item.profile != 'arm64')
+        or (_ztp_platforms[item.spoke].arch == 'aarch64' and not _ztp_platforms[item.spoke].is_vm)
+      - item.profile != 'arm64'
+        or _ztp_normalized_vaults[item.spoke].master0.ironic_agent_image_override is defined
+    fail_msg: >-
+      Spoke {{ item.spoke }} (arch={{ _ztp_platforms[item.spoke].arch }},
+      vm={{ _ztp_platforms[item.spoke].is_vm }}) cannot use profile
+      {{ item.profile }}. Bare-metal x86 profiles require arch x86_64 and a
+      non-VM model; vm-x86 requires a VM (model VM / vendor KVM); arm64
+      requires arch aarch64, a non-VM model and a Vault
+      master0.ironic_agent_image_override.
+    quiet: true
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"
+
+- name: Assert the spoke and profile are safe path components
+  ansible.builtin.assert:
+    that:
+      - item.spoke is match('^[A-Za-z0-9._-]+$')
+      - item.profile is match('^[A-Za-z0-9._-]+$')
+    fail_msg: >-
+      Invalid selection {{ item }}: spoke and profile are used as directory
+      names and may contain only letters, digits, dot, underscore and dash.
+    quiet: true
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"
+
+# One tree per spoke/profile, under <TARGET_GIT_PATH>/<ocp_version>/<spoke>/<profile>.
+- name: Initialise the per-spoke selection list
+  ansible.builtin.set_fact:
+    ztp_selections: []
+
+- name: Build the per-spoke output selections
+  ansible.builtin.set_fact:
+    ztp_selections: >-
+      {{ ztp_selections + [ item | combine({
+           'output_path': ((ztp_target_path ~ '/') if ztp_target_path | length > 0 else '')
+                          ~ ocp_version ~ '/' ~ item.spoke ~ '/' ~ item.profile,
+           'out_root': ztp_out_root ~ '/' ~ ocp_version ~ '/' ~ item.spoke ~ '/' ~ item.profile }) ] }}
+  loop: "{{ spoke_profiles }}"
+  loop_control:
+    label: "{{ item.spoke }}:{{ item.profile }}"

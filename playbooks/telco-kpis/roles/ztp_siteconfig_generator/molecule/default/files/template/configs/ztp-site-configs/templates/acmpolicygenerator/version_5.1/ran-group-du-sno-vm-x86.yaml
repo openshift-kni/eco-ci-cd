@@ -1,0 +1,28 @@
+apiVersion: policy.open-cluster-management.io/v1
+kind: PolicyGenerator
+metadata:
+  name: group-du-sno-vm-x86
+policyDefaults:
+  placement:
+    labelSelector:
+      matchExpressions:
+        - key: group-du-sno-vm-x86
+          operator: Exists
+policies:
+  - name: group-du-sno-vm-x86-config-policy
+    manifests:
+      - path: source-crs/reference-crs/PerformanceProfile-SetSelector.yaml
+        patches:
+          - spec:
+              cpu:
+                isolated: 2-23
+                reserved: 0-1
+              hugepages:
+                pages:
+                  - count: 4
+                    size: 1G
+              numa:
+                topologyPolicy: best-effort
+              realTimeKernel:
+                enabled: true
+      - path: source-crs/reference-crs/TunedPerformancePatch.yaml

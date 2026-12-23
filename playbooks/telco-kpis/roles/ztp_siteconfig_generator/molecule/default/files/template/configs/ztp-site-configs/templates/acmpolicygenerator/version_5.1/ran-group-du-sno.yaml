@@ -1,0 +1,14 @@
+apiVersion: policy.open-cluster-management.io/v1
+kind: PolicyGenerator
+metadata:
+  name: group-du-sno
+policyDefaults:
+  placement:
+    labelSelector:
+      matchExpressions:
+        - key: group-du-sno
+          operator: Exists
+policies:
+  - name: group-du-sno-config-policy
+    manifests:
+      - path: source-crs/reference-crs/PtpConfigSlaveForEvent.yaml

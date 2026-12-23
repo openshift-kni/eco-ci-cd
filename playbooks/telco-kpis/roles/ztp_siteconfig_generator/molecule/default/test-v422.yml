@@ -1,0 +1,163 @@
+---
+# OCP 4.22 regression coverage: version-conditional rendering.
+#   - the capability gate must NOT add ClusterAPI/CompatibilityRequirements
+#     below 5.0 (the pre-gate default must stay minimal),
+#   - NIC names must lose the npN suffix (RHEL 9 naming).
+# Self-contained (no vars-fixture include): vars_files would win over play
+# vars, so the 4.22 overrides must not fight the 5.1 fixture defaults. Uses
+# its own workspace so the 5.1 artifacts stay untouched.
+- name: Converge — OCP 4.22
+  hosts: localhost
+  gather_facts: true
+
+  vars:
+    mol_root: /tmp/molecule-ztp-siteconfig-422
+    ocp_version: "4.22"
+    spoke_profiles:
+      - { spoke: node-a, profile: baseline }
+    spoke_vaults:
+      node-a:
+        master0:
+          hostname: node-a.example.com
+          ansible_host: 192.0.2.11
+          bmc_address: redfish-virtualmedia+https://bmc-node-a.example.com/redfish/v1/Systems/System.Embedded.1
+          boot_mac_address: "02:00:00:00:01:01"
+          ptp_nic: ens2f3np3
+          sriov_nics:
+            fronthaul: ens3f0np0
+            midhaul: ens3f1np1
+          sriov_device_id: "1593"
+          sriov_vendor: "8086"
+          ens2f0np0_mac: "02:00:00:00:01:01"
+          ens2f1np1_mac: "02:00:00:00:01:02"
+          ens2f2np2_mac: "02:00:00:00:01:03"
+          ens2f3np3_mac: "02:00:00:00:01:04"
+          ens3f0np0_mac: "02:00:00:00:01:05"
+          ens3f1np1_mac: "02:00:00:00:01:06"
+          ens3f2np2_mac: "02:00:00:00:01:07"
+          ens3f3np3_mac: "02:00:00:00:01:08"
+        masters:
+          base_domain: example.com
+          cluster_network_cidr: 10.128.0.0/14
+          cluster_network_host_prefix: "23"
+          machine_network_cidr: 192.0.2.0/24
+          service_network_cidr: 172.30.0.0/16
+          default_gateway: 192.0.2.254
+          cpu_partitioning_mode: AllNodes
+          network_type: OVNKubernetes
+          arch: x86_64
+          vendor: Example
+          model: TEST
+        nodes:
+          ntp_servers: 192.0.2.123,192.0.2.124
+    spoke_dns:
+      node-a: 192.0.2.53
+    ssh_public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleKeyForTestsOnly test@example.com
+    template_repo_url: "file://{{ mol_root }}/template-src"
+    template_repo_branch: ztp-site-configs-templates
+    template_repo_path: configs/ztp-site-configs/templates
+    target_repo_url: "file://{{ mol_root }}/target.git"
+    target_repo_path: ztp-site-configs
+    target_git_branch: molecule-generated-422
+    git_repo_token: ""
+    overwrite_branch: true
+    dry_run: false
+
+  tasks:
+    - name: Reset the 4.22 workspace
+      ansible.builtin.file:
+        path: "{{ mol_root }}"
+        state: absent
+
+    - name: Create the template source directory
+      ansible.builtin.file:
+        path: "{{ mol_root }}/template-src/configs"
+        state: directory
+        mode: '0700'
+
+    - name: Copy the fixture template tree
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/files/template/configs/ztp-site-configs"
+        dest: "{{ mol_root }}/template-src/configs/"
+        mode: preserve
+
+    - name: Initialise the template repository
+      ansible.builtin.command:
+        argv: [git, init, -b, ztp-site-configs-templates]
+        chdir: "{{ mol_root }}/template-src"
+      changed_when: true
+
+    - name: Stage the template fixture
+      ansible.builtin.command:
+        argv: [git, add, -A]
+        chdir: "{{ mol_root }}/template-src"
+      changed_when: true
+
+    - name: Commit the staged template fixture
+      ansible.builtin.command:
+        argv:
+          - git
+          - -c
+          - user.name=molecule
+          - -c
+          - user.email=molecule@example.com
+          - commit
+          - -m
+          - template fixture
+        chdir: "{{ mol_root }}/template-src"
+      changed_when: true
+
+    - name: Create the bare target repository
+      ansible.builtin.command:
+        argv: [git, init, --bare, "{{ mol_root }}/target.git"]
+      changed_when: true
+
+    - name: Run the generator role
+      ansible.builtin.include_role:
+        name: ztp_siteconfig_generator
+
+- name: Verify — OCP 4.22 rendering
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    mol_root: /tmp/molecule-ztp-siteconfig-422
+    mol_branch: molecule-generated-422
+    mol_out: ztp-site-configs
+    mol_ci: "{{ mol_out }}/4.22/node-a/baseline/clusterinstance/version_4.22/node-a-v422.yaml"
+    mol_pg: "{{ mol_out }}/4.22/node-a/baseline/acmpolicygenerator/version_4.22/node-a-v422.yaml"
+
+  tasks:
+    - name: List the generated tree
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", ls-tree, -r, --name-only, "{{ mol_branch }}"]
+      register: _tree
+      changed_when: false
+
+    - name: Read the generated ClusterInstance
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ mol_ci }}"]
+      register: _ci
+      changed_when: false
+
+    - name: Read the generated per-spoke policy
+      ansible.builtin.command:
+        argv: [git, "--git-dir={{ mol_root }}/target.git", show, "{{ mol_branch }}:{{ mol_pg }}"]
+      register: _pg
+      changed_when: false
+
+    - name: Assert the 4.22 rendering is version-correct
+      ansible.builtin.assert:
+        that:
+          - mol_ci in _tree.stdout_lines
+          - mol_pg in _tree.stdout_lines
+          - (_ci.stdout | from_yaml).spec.clusterImageSetNameRef == '4.22'
+          - (_ci.stdout | from_yaml).spec.extraLabels.ManagedCluster['du-profile'] == 'v4.22'
+          - "'ClusterAPI' not in ((_ci.stdout | from_yaml).spec.installConfigOverrides | from_json).capabilities.additionalEnabledCapabilities"
+          - "'CompatibilityRequirements' not in ((_ci.stdout | from_yaml).spec.installConfigOverrides | from_json).capabilities.additionalEnabledCapabilities"
+          # RHEL 9 naming: the npN suffix is stripped below 5.0
+          - "'interface: ens2f3' in _pg.stdout"
+          - "'np3' not in _ci.stdout"
+          - "'np0' not in _ci.stdout"
+        fail_msg: "4.22 rendering leaked 5.x capabilities or npN NIC names"
+        quiet: true

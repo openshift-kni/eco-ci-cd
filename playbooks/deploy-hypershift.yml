@@ -11,6 +11,8 @@
 
 ## Overview:
 # This playbook automates the preparation of a management cluster for HyperShift. It includes:
+# - Version resolution: parses the 'release' input with the ocp_version_facts role; the
+#     derived major.minor version drives operator channels and OS image selection.
 # - Operator deployment: imports deploy-ocp-operators.yml to install multicluster-engine,
 #     advanced-cluster-management, lvms-operator and metallb-operator.
 # - MultiClusterEngine setup: creates the MultiClusterEngine custom resource with the
@@ -43,11 +45,17 @@
 
 # variables:
 # - kubeconfig: path to the kubeconfig file of the management cluster
+# - release: OpenShift release to prepare the cluster for, parsed by the ocp_version_facts
+#     role in the first play. Accepts a minor release (e.g. "4.19"), an exact version
+#     (e.g. "4.19.12") or a full pull spec (e.g. "quay.io/.../ocp-release:4.19.12-x86_64").
+#     The derived major.minor version is used for operator channels, the multicluster-engine
+#     FBC repo and AgentServiceConfig OS image selection.
 
 # optional variables:
-# - arch: CPU architecture used to select OS images (default: x86_64)
-# - version: OpenShift version used to select OS images for AgentServiceConfig
-#     (default: 5.0)
+# - arch: CPU architecture used to select OS images and resolve the release stream
+#     (default: x86_64)
+# - release_age_max_days: maximum age in days allowed for the release image resolved from
+#     the release stream (default: 10000)
 # - lvm_storage_device_class: LVMS device class name (default: vg1)
 # - lvm_storage_device_paths: list of block devices for the LVMS volume group
 #     (default: [/dev/vdb])
@@ -55,25 +63,50 @@
 #     (default: lvms-{{ lvm_storage_device_class }})
 # - agent_service_db_storage_size: AgentServiceConfig databaseStorage size (default: 10Gi)
 # - agent_service_fs_storage_size: AgentServiceConfig filesystemStorage size (default: 50Gi)
-# - version: OCP version passed to deploy-ocp-operators.yml for catalog index selection;
-#     if unset, it is extracted from the running cluster
 
 # usage:
 # ansible-playbook ./playbooks/deploy-hypershift.yml \
 #   -i ./inventories/ocp-deployment/build-inventory.py \
-#   --extra-vars 'kubeconfig=/path/to/kubeconfig version=4.17'
+#   --extra-vars 'kubeconfig=/path/to/kubeconfig release=4.17'
 ---
+- name: Set OCP version facts
+  hosts: bastion
+  gather_facts: false
+  tasks:
+    - name: Ensure required variables are defined
+      ansible.builtin.assert:
+        that:
+          - kubeconfig is defined
+          - release is defined and release | string | length > 0
+        fail_msg: >-
+          Missing required variables. Provide both kubeconfig and release
+          (e.g. --extra-vars 'kubeconfig=/path/to/kubeconfig release=4.19')
+
+    - name: Set OCP version facts
+      ansible.builtin.import_role:
+        name: ocp_version_facts
+      vars:
+        ocp_version_facts_release: "{{ release }}"
+        ocp_version_release_age_max_days: "{{ release_age_max_days | default(10000) | int }}"
+        ocp_version_facts_arch: "{{ arch | default('x86_64') }}"
+
+    - name: Set version for the rest of the playbook from the parsed facts
+      ansible.builtin.set_fact:
+        version: "{{ ocp_version_facts_major }}.{{ ocp_version_facts_minor }}"
+
 - name: Deploy operators for Hypershift Cluster
   ansible.builtin.import_playbook: deploy-ocp-operators.yml
   vars:
     operators:
       - name: multicluster-engine
-        catalog: redhat-operators
+        catalog: redhat-operators-mce-art
         nsname: multicluster-engine
-        deploy_default_config: false
-        ns_labels:
-          workload.openshift.io/allowed: management
-          name: multicluster-engine
+        fbc_iib_repo: "mce-{{ version }}__v{{ version }}__backplane-rhel9-operator"
+        channel: "stable-{{ version }}"
+        og_name: "multicluster-engine"
+        subscription_name: "multicluster-engine"
+        deploy_default_config: true
+        og_spec: {}
 
       - name: advanced-cluster-management
         catalog: redhat-operators
@@ -107,7 +140,7 @@
     K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
   vars:
     arch: "x86_64"
-    version: "5.0"
+    version: "{{ ocp_version_facts_major }}.{{ ocp_version_facts_minor }}"
     lvm_storage_device_class: "vg1"
     storage_class_name: "lvms-{{ lvm_storage_device_class }}"
     lvm_storage_device_paths:

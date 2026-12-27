@@ -1,0 +1,20 @@
+{% if odf_external_secret_namespace | default('') | trim | length > 0 %}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ odf_external_secret_name | default('rook-ceph-external-cluster-details') }}
+  namespace: {{ odf_external_secret_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: eco-ci-cd
+{% if spoke_cluster | default('') | length > 0 %}
+  annotations:
+    eco-ci-cd/spoke-cluster: {{ spoke_cluster }}
+{% endif %}
+type: Opaque
+data:
+{% if odf_external_cluster_details_b64 | default('') | length > 0 %}
+  external_cluster_details: {{ odf_external_cluster_details_b64 }}
+{% else %}
+  external_cluster_details: {{ (odf_external_cluster_details if odf_external_cluster_details is string else odf_external_cluster_details | to_json) | b64encode }}
+{% endif %}
+{% endif %}

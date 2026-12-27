@@ -68,7 +68,19 @@ data:
       location = "registry.redhat.io/odf4"
 
       [[registry.mirror]]
+        location = "{{ disconnected_registry_url }}:{{ disconnected_registry_port }}/odf4"
+        pull-from-mirror = "digest-only"
+
+      [[registry.mirror]]
         location = "{{ disconnected_registry_url }}:{{ disconnected_registry_port }}/operators/odf4"
+        pull-from-mirror = "digest-only"
+
+    [[registry]]
+      prefix = ""
+      location = "registry.redhat.io/rhel9"
+
+      [[registry.mirror]]
+        location = "{{ disconnected_registry_url }}:{{ disconnected_registry_port }}/operators/rhel9"
         pull-from-mirror = "digest-only"
 
     [[registry]]

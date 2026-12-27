@@ -31,4 +31,4 @@
     - sample-device-A
     - sample-device-B
     - sample-device-C
-  when: run_e2e_tests | bool
+  when: run_pod_tests | bool or run_container_tests | bool or run_reboot_tests | bool

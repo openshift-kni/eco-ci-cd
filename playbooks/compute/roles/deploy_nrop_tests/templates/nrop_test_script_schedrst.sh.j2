@@ -18,15 +18,6 @@ podman run --rm --name nrop-container-tests \
 {% if cooldown_timeout|default("") != "" %}
   -e E2E_NROP_TEST_COOLDOWN={{ cooldown_timeout }} \
 {% endif %}
-{% if sample_device_type_1|default("") != "" %}
-  -e E2E_NROP_DEVICE_TYPE_1={{ sample_device_type_1 }} \
-{% endif %}
-{% if sample_device_type_2|default("") != "" %}
-  -e E2E_NROP_DEVICE_TYPE_2={{ sample_device_type_2 }} \
-{% endif %}
-{% if sample_device_type_3|default("") != "" %}
-  -e E2E_NROP_DEVICE_TYPE_3={{ sample_device_type_3 }} \
-{% endif %}
   -e E2E_NROP_INFRA_SETUP_SKIP=true \
   -e E2E_VALIDATE_SCHEDULER_IMAGE=true \
   -e E2E_NROP_MUSTGATHER_IMAGE={{ numa_mustgather_image }} \

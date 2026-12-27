@@ -17,11 +17,6 @@ image_uri:
   prod: registry.redhat.io/openshift4
   stage: registry.stage.redhat.io/openshift4
 
-# # devices
-sample_device_type_1: example.com/deviceA
-sample_device_type_2: example.com/deviceB
-sample_device_type_3: example.com/deviceC
-
 # Test to skip
 ginkgo_skip: "84312|should converge with mixed SELinux policy across node groups"
 

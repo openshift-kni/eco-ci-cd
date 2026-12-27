@@ -6,7 +6,7 @@ This Ansible role, `nrop_testing`, is designed to automate end-to-end (E2E) test
 
 - Launches E2E NRO/NUMA tests using the official test image and cluster `kubeconfig`
 - Supports both connected and disconnected OpenShift environments (mirrored images, etc)
-- Allows fine-grained control over test selection, timeouts, device types, and teardown/cooldown parameters
+- Allows fine-grained control over test selection, timeouts, and teardown/cooldown parameters
 - Collects junit test results for reporting in downstream CI pipelines
 
 ## Expected Variables
@@ -21,7 +21,6 @@ You can adjust the execution by providing the following variables:
 | `disconnected_install` | No       | Set `true` for disconnected installs (default: `true`)              |
 | `teardown_timeout`     | No       | Timeout override for teardown stage                                 |
 | `cooldown_timeout`     | No       | Timeout override for cooldown stage                                 |
-| `sample_device_type_1/2/3` | No   | Custom device type override variables                               |
 | `ginkgo_focus`         | No       | Regex/filter to focus a subset of E2E tests                        |
 | `ginkgo_skip`          | No       | Regex/filter to skip a subset of E2E tests                         |
 | `test_phase`           | No       | Test phase: `pod`, `container`, or `reboot` (default: `pod`)         |

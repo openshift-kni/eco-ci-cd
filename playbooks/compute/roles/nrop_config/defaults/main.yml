@@ -13,7 +13,6 @@ nrop_config_operator_only: false
 nrop_config_worker_pool: worker
 nrop_config_cpu_discovery_only: false  # Discover CPUs without applying a PerformanceProfile
 nrop_config_prepared_scheduler_image: ""
-nrop_config_deploy_sample_devices: true
 topology_manager_scope: "pod"
 scheduler_image_name: noderesourcetopology-scheduler
 image_uri:
@@ -25,6 +24,3 @@ reserved_cpu_count: 4
 rt_kernel: "true"
 ppc_image: "registry.redhat.io/openshift4/ose-cluster-node-tuning-rhel9-operator:v4.21"
 ppc_image_rhel8: "registry.redhat.io/openshift4/ose-cluster-node-tuning-operator:v4.12"
-
-# sample device settings
-device_plugin_image: "quay.io/k8stopologyawareschedwg/sample-device-plugin:v0.2.2"

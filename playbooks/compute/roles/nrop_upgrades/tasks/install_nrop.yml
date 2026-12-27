@@ -88,7 +88,6 @@
     nrop_config_target_version: "{{ nrop_operator_version }}"
     nrop_config_operator_only: "{{ nrop_artifact_phase == 'upgrade' and upgrade_type in ['eus', 'canary'] }}"
     nrop_config_worker_pool: "{{ nrop_worker_mcp | default('worker') }}"
-    nrop_config_deploy_sample_devices: false
     nrop_config_prepared_scheduler_image: >-
       {{ ((nrop_upgrade_scheduler_image | regex_replace(':[^/]+$', '')) ~ '@' ~ nrop_upgrade_scheduler_digest)
          if nrop_artifact_phase == 'upgrade' else '' }}

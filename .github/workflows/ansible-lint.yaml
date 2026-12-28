@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   build:
-    name: Ansible Lint
+    name: ansible-lint
     runs-on: ubuntu-latest
     steps:
       - name: Code Checkout

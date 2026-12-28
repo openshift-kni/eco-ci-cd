@@ -1,0 +1,59 @@
+---
+- name: Ensure OCP version is set
+  ansible.builtin.assert:
+    that:
+      - ocp_version_facts_minor is defined
+      - ocp_version_facts_major is defined
+    fail_msg: please run ocp_version_facts role before
+
+- name: Set pre-GA index version
+  ansible.builtin.set_fact:
+    prega_version: >-
+      {{ ocp_version_facts_major }}.{{ ocp_version_facts_minor }}
+
+- name: Deploy pre-GA ImageDigestMirrorSet
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig | default(omit) }}"
+    state: present
+    definition:
+      apiVersion: config.openshift.io/v1
+      kind: ImageDigestMirrorSet
+      metadata:
+        name: prega-operator-index-short
+        labels:
+          operators.openshift.org/catalog: "true"
+      spec:
+        imageDigestMirrors: "{{ (prega_mirrors | from_yaml) | unique }}"
+  vars:
+    prega_repositories: >-
+      {{ lookup('ansible.builtin.file', 'prega-repositories.yml') | from_yaml }}
+    # OCP 5.x pre-GA operators reference images under the openshift5
+    # namespace instead of openshift4, so translate for major version >= 5.
+    prega_mirrors: |
+      {% set major = ocp_version_facts_major | int %}
+      {% for namespace, images in prega_repositories.items() %}
+      {% for image in images %}
+      {% set repo_namespace = namespace %}
+      {% if namespace == 'openshift4' and major >= 5 %}
+      {% set repo_namespace = 'openshift5' %}
+      {% endif %}
+      - source: registry.redhat.io/{{ repo_namespace }}/{{ image }}
+        mirrors:
+          - quay.io/prega/test/{{ repo_namespace }}/{{ image }}
+      {% endfor %}
+      {% endfor %}
+
+- name: Deploy pre-GA CatalogSource
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig | default(omit) }}"
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: CatalogSource
+      metadata:
+        name: "{{ catalogsource_name | default('prega-operator-index') }}"
+        namespace: openshift-marketplace
+      spec:
+        image: "quay.io/prega/prega-operator-index:v{{ prega_version }}"
+        displayName: "Red Hat Custom Operators Catalog for {{ prega_version }}"
+        sourceType: grpc

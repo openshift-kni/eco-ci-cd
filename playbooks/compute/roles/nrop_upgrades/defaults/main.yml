@@ -5,7 +5,9 @@ to_ocp_version: ""
 upgrade_env: prod-stage
 nrop_channel: stable
 apply_perf_profile: true
-run_e2e_tests: false
+run_pod_tests: false
+run_container_tests: false
+run_reboot_tests: false
 topology_manager_scope: pod
 verify_deployment: false
 verify_persistent_workload: true

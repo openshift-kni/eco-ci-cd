@@ -32,7 +32,7 @@
     fail_msg: NROP testing after canary requires canary_cleanup=true
   when:
     - upgrade_type == 'canary'
-    - run_e2e_tests | bool
+    - run_pod_tests | bool or run_container_tests | bool or run_reboot_tests | bool
 
 - name: Validate OCP references
   ansible.builtin.assert:

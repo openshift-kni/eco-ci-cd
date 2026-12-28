@@ -76,7 +76,8 @@
         name: openshift-node-performance-profile
       register: sno_profile_status
       until: >-
-        sno_profile_status.resources | length == 1 and
+        sno_profile_status is succeeded and
+        (sno_profile_status.resources | default([]) | length) == 1 and
         (sno_profile_status.resources[0].status.conditions | default([]) |
          selectattr('type', 'equalto', 'Available') |
          selectattr('status', 'equalto', 'True') | list | length) == 1
@@ -90,7 +91,8 @@
         name: master
       register: sno_profile_updated_pool
       until: >-
-        sno_profile_updated_pool.resources | length == 1 and
+        sno_profile_updated_pool is succeeded and
+        (sno_profile_updated_pool.resources | default([]) | length) == 1 and
         sno_profile_updated_pool.resources[0].status.readyMachineCount | int == 1 and
         sno_profile_updated_pool.resources[0].status.updatedMachineCount | int == 1 and
         sno_profile_updated_pool.resources[0].status.degradedMachineCount | int == 0

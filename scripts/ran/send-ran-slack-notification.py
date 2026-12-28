@@ -72,6 +72,12 @@ def construct_message(args):
         section += f"\nSent to Report Portal: {args.reportportal_url_sno_day2_worker}"
         sections.append(section)
 
+    # ARM IBX section
+    if args.reportportal_url_arm_ibx:
+        section = "\n*ARM IBX*\n____________"
+        section += f"\nSent to Report Portal: {args.reportportal_url_arm_ibx}"
+        sections.append(section)
+
     # IBU section
     if args.reportportal_url_ibu:
         section = "\n*IBU*\n____________"
@@ -144,6 +150,7 @@ def parse_arguments():
     parser.add_argument("--reportportal-url-ptp-gm", required=False, help="Report Portal URL for PTP GM")
     parser.add_argument("--reportportal-url-sno-day2-worker", required=False,
                         help="Report Portal URL for SNO Day2 Worker")
+    parser.add_argument("--reportportal-url-arm-ibx", required=False, help="Report Portal URL for ARM IBX")
     parser.add_argument("--reportportal-url-ibu", required=False, help="Report Portal URL for IBU")
     parser.add_argument("--reportportal-url-ibi", required=False, help="Report Portal URL for IBI")
     parser.add_argument("--reportportal-url-oran", required=False, help="Report Portal URL for O-RAN")

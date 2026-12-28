@@ -15,6 +15,9 @@
 #     derived major.minor version drives operator channels and OS image selection.
 # - Operator deployment: imports deploy-ocp-operators.yml to install multicluster-engine,
 #     advanced-cluster-management, lvms-operator and metallb-operator.
+# - Catalog selection: operators install from the pre-GA 'prega-operator-index'
+#     CatalogSource for versions >= prega_min_version (pre-release) and from
+#     'redhat-operators' for GA releases.
 # - MultiClusterEngine setup: creates the MultiClusterEngine custom resource with the
 #     hypershift and hypershift-local-hosting components enabled and waits for it to
 #     become Available.
@@ -37,7 +40,7 @@
 # - pre-configured hosts_vars and grup_vars directories
 # - The management cluster requires an additional unused disk, separate from the OS disk,
 #     on each node selected for LVM storage (including SNO). Existing free space
-#     in the OS filesystem is not sufficient. Default device: /dev/vda2;
+#     in the OS filesystem is not sufficient. Default device: /dev/vdb;
 #     override lvm_storage_device_paths for your hardware.
 # - LVMS dynamically provisions multiple PVCs from that disk. The default class
 #     is lvms-vg1. Existing LSO-managed disks must be released and cleaned before
@@ -56,6 +59,9 @@
 #     (default: x86_64)
 # - release_age_max_days: maximum age in days allowed for the release image resolved from
 #     the release stream (default: 10000)
+# - prega_min_version: minimum OCP version whose operators install from the pre-GA
+#     'prega-operator-index' CatalogSource; older versions install from
+#     'redhat-operators' (default: 5.1)
 # - lvm_storage_device_class: LVMS device class name (default: vg1)
 # - lvm_storage_device_paths: list of block devices for the LVMS volume group
 #     (default: [/dev/vdb])
@@ -72,6 +78,8 @@
 - name: Set OCP version facts
   hosts: bastion
   gather_facts: false
+  vars:
+    prega_min_version: "5.1"
   tasks:
     - name: Ensure required variables are defined
       ansible.builtin.assert:
@@ -94,22 +102,34 @@
       ansible.builtin.set_fact:
         version: "{{ ocp_version_facts_major }}.{{ ocp_version_facts_minor }}"
 
+    - name: Set Catalog source name
+      ansible.builtin.set_fact:
+        catalog_source_name: prega-operator-index
+      when: version is version(prega_min_version, '>=')
+
+    - name: Set Catalog source name to redhat-operators
+      ansible.builtin.set_fact:
+        catalog_source_name: redhat-operators
+      when: version is version(prega_min_version, '<')
+
+    - name: Deploy Prega index operator
+      ansible.builtin.import_tasks: tasks/deploy_prega_index.yml
+      when: catalog_source_name == 'prega-operator-index'
+
 - name: Deploy operators for Hypershift Cluster
   ansible.builtin.import_playbook: deploy-ocp-operators.yml
   vars:
     operators:
       - name: multicluster-engine
-        catalog: redhat-operators-mce-art
+        catalog: "{{ catalog_source_name }}"
         nsname: multicluster-engine
-        fbc_iib_repo: "mce-{{ version }}__v{{ version }}__backplane-rhel9-operator"
-        channel: "stable-{{ version }}"
-        og_name: "multicluster-engine"
-        subscription_name: "multicluster-engine"
-        deploy_default_config: true
-        og_spec: {}
+        deploy_default_config: false
+        ns_labels:
+          workload.openshift.io/allowed: management
+          name: multicluster-engine
 
       - name: advanced-cluster-management
-        catalog: redhat-operators
+        catalog: "{{ catalog_source_name }}"
         nsname: open-cluster-management
         deploy_default_config: false
         ns_labels:
@@ -117,7 +137,7 @@
           name: open-cluster-management
 
       - name: lvms-operator
-        catalog: redhat-operators
+        catalog: "{{ catalog_source_name }}"
         nsname: openshift-storage
         deploy_default_config: false
         ns_labels:
@@ -125,7 +145,7 @@
           name: openshift-storage
 
       - name: metallb-operator
-        catalog: redhat-operators
+        catalog: "{{ catalog_source_name }}"
         nsname: metallb-system
         deploy_default_config: true
         og_spec: {}

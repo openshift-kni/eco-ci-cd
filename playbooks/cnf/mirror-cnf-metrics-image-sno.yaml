@@ -57,6 +57,9 @@
         api_version: v1
         kind: Node
       register: sno_nodes
+      until: sno_nodes is succeeded
+      retries: 30
+      delay: 10
 
     - name: Require a Ready single-node control-plane and worker
       ansible.builtin.assert:

@@ -336,7 +336,9 @@
     idms_manifests: "{{ mirror_manifests.files | map(attribute='path') | select('search', 'idms-.*\\.yaml$') | list }}"
 
 - name: Apply ImageDigestMirrorSet manifests
-  when: cv.resources[0].status.desired.version is version('4.14', '>=')
+  when:
+    - ocp_operator_mirror_set_catalog | default(true) | bool
+    - cv.resources[0].status.desired.version is version('4.14', '>=')
   loop: "{{ idms_manifests }}"
   loop_control:
     loop_var: idms_manifest
@@ -348,6 +350,7 @@
     - Cleanup ocp_operator_mirror artifacts
 
 - name: Apply CatalogSources manifests
+  when: ocp_operator_mirror_set_catalog | default(true) | bool
   loop: "{{ cs_manifests }}"
   loop_control:
     loop_var: cs_manifest

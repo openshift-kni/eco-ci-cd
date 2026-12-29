@@ -18,6 +18,11 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip install ansible ansible-lint
+      - name: Install Ansible collections
+        # Collections are pinned to git refs and every transitive dependency is
+        # listed explicitly in requirements.yml, so resolution must be disabled.
+        # ansible-lint itself runs with offline: true and will not install them.
+        run: ansible-galaxy collection install --no-deps -r requirements.yml
       - name: Run ansible-lint
         env:
           ANSIBLE_DEPRECATION_WARNINGS: 'False'

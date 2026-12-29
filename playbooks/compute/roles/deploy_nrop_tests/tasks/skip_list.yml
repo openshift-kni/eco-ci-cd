@@ -73,6 +73,7 @@
     ginkgo_label: "{{ _ginkgo_label }}"
   when:
     - ginkgo_label is undefined or ginkgo_label | length == 0
+    - ginkgo_focus is undefined or ginkgo_focus | length == 0
     - test_env == "prod"
 
 - name: Save test scripts

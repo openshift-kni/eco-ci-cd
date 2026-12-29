@@ -123,6 +123,8 @@
 # - arch: CPU architecture for the InfraEnv and release image (default: x86_64)
 # - base_dns_domain: base DNS domain (default: from inventory host_vars/bastion)
 # - release_age_max_days: maximum age in days for the release image (default: 10000)
+# - prega_min_version: minimum OCP major.minor for the discovery ISO to use
+#     the pre-GA mirror (default: 5.1, as in deploy-hypershift.yml)
 # - hypershift_bmc_disable_cert_verification: disable TLS verification when the
 #     BareMetalHost talks to the BMC (default: true, needed for the self-signed
 #     sushy-tools certificate).
@@ -168,6 +170,14 @@
     K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
   vars:
     spoke_kubeconfig_folder: "/home/telcov10n/project/generated/{{ spoke_cluster_name }}/auth"
+    prega_min_version: "5.1"
+    hypershift_ocp_version: >-
+      {{ ocp_version_facts_major }}.{{ ocp_version_facts_minor }}
+    hypershift_use_prega: >-
+      {{ hypershift_ocp_version is version(prega_min_version, '>=') }}
+    hypershift_mirror_registry_ref:
+      name: prega-discovery-mirror
+      namespace: "clusters-{{ spoke_cluster_name }}"
 
   tasks:
     - name: Ensure cluster_name is defined
@@ -502,6 +512,23 @@
                  | json_query(_hypershift_worker_mac_map_query) }}
       loop: "{{ hypershift_worker_nodes }}"
 
+    # Discovery runs before the worker can inherit cluster mirror settings.
+    - name: Configure the pre-GA mirror for Assisted Installer discovery images
+      when: hypershift_use_prega | bool
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata: "{{ hypershift_mirror_registry_ref }}"
+          data:
+            registries.conf: |
+              [[registry]]
+              location = "registry.redhat.io/multicluster-engine"
+              mirror-by-digest-only = true
+              [[registry.mirror]]
+              location = "quay.io/prega/test/multicluster-engine"
+
     - name: Create Hypershift InfraEnv
       kubernetes.core.k8s:
         state: present
@@ -513,6 +540,9 @@
             namespace: "clusters-{{ spoke_cluster_name }}"
           spec:
             cpuArchitecture: "{{ arch | default('x86_64') }}"
+            mirrorRegistryRef: >-
+              {{ hypershift_mirror_registry_ref
+                 if hypershift_use_prega | bool else omit }}
             pullSecretRef:
               name: "{{ spoke_cluster_name }}-pull-secret"
             sshAuthorizedKey: "{{ hypershift_ssh_public_key }}"

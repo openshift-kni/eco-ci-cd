@@ -67,7 +67,9 @@ cd eco-ci-cd
 
 ```bash
 # Install Ansible collection dependencies
-ansible-galaxy collection install -r requirements.yml
+# Collections are pulled from git (not galaxy.ansible.com); every transitive
+# dependency is pinned in requirements.yml, so --no-deps is required.
+ansible-galaxy collection install --no-deps -r requirements.yml
 ```
 
 ## License

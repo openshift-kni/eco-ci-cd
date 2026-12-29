@@ -30,7 +30,10 @@ RUN python3 -m pip install --no-cache-dir -r pip.txt && \
 COPY requirements.yml ansible.cfg /eco-ci-cd/
 # Install collection requirements. They are sourced from git, not galaxy.ansible.com,
 # and every transitive dependency is pinned in requirements.yml, hence --no-deps.
-RUN ansible-galaxy collection install --no-cache --no-deps -r requirements.yml
+RUN GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=advice.detachedHead \
+    GIT_CONFIG_VALUE_0=false \
+    ansible-galaxy collection install --no-cache --no-deps -r requirements.yml
 
 # Copy application files to eco-ci-cd folder
 COPY . .

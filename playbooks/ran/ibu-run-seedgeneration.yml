@@ -21,6 +21,7 @@
 # Optional: kubeconfig, eco_gotest_dir, script_name,
 #           ibu_seedgeneration_cr_name (default: seedimage),
 #           ibu_seedgeneration_wait_mcp (default true),
+#           ibu_seedgeneration_require_test_success (default false),
 #           ibu_seedgeneration_async_timeout (default 43200)
 
 - name: Run seedgeneration with pull-secret backup/restore
@@ -293,3 +294,11 @@
                 _ibu_seedgen_run.rc | default('unknown')
               }}).
               conditions={{ _conds | to_json }}
+
+    # Check the final attempt after recovery so a test failure alone never deletes the CR.
+    - name: Require successful seedgeneration tests when requested
+      when: ibu_seedgeneration_require_test_success | default(false) | bool
+      ansible.builtin.assert:
+        that:
+          - _ibu_seedgen_run.rc | default(125) == 0
+        fail_msg: "SeedGenerator completed but eco-gotests exited with {{ _ibu_seedgen_run.rc | default('unknown') }}."

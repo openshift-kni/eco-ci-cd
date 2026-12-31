@@ -9,7 +9,8 @@ which fails if there is only one test suite
 This can be removed when https://github.com/weiwei/junitparser/pull/142 is merged
 
 Environment Variables:
-    SHARED_DIR: Directory containing XML files (default: current directory)
+    TESTS_DIR: Directory containing XML files (takes precedence over SHARED_DIR)
+    SHARED_DIR: Fallback directory containing XML files (default: current directory)
     KNOWN_FAILURES: JSON array of test identifiers to ignore
                    e.g., '["test1", "test2"]' or '[{"test_id": "test1"}]'
 
@@ -201,7 +202,7 @@ def main() -> int:
     """Main entry point."""
     tests_file_dir = os.getenv('TESTS_DIR', os.getenv('SHARED_DIR', '.'))
 
-    print(f'Using Dirctory {tests_file_dir}')
+    print(f'Using Directory {tests_file_dir}')
     return verify_junit_reports(tests_file_dir)
 
 

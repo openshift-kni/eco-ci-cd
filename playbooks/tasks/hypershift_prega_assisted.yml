@@ -1,0 +1,69 @@
+---
+- name: Read the hub's existing Assisted Service configuration
+  kubernetes.core.k8s_info:
+    api_version: agent-install.openshift.io/v1beta1
+    kind: AgentServiceConfig
+    name: agent
+  register: hypershift_existing_asc
+
+- name: Preserve existing hub mirrors and unrelated image overrides
+  vars:
+    asc: "{{ hypershift_existing_asc.resources[0] }}"
+  ansible.builtin.assert:
+    that:
+      - asc.spec.mirrorRegistryRef.name | default('') in ['', hypershift_assisted_mirror_name]
+      - (asc.metadata.annotations | default({})).get(hypershift_override_annotation, '') in ['', 'assisted-service-prega']
+    fail_msg: >-
+      AgentServiceConfig/agent already references a different mirror or override.
+      Review the shared Assisted Service configuration before changing it.
+  when: hypershift_existing_asc.resources | length > 0
+
+- name: Check for an existing pre-GA mirror ConfigMap
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: ConfigMap
+    namespace: multicluster-engine
+    name: "{{ hypershift_assisted_mirror_name }}"
+  register: hypershift_existing_mirror
+
+- name: Refuse to overwrite a shared mirror with different configuration
+  ansible.builtin.assert:
+    that:
+      - hypershift_existing_mirror.resources[0].data | default({}) == hypershift_assisted_mirror_data
+    fail_msg: >-
+      ConfigMap multicluster-engine/{{ hypershift_assisted_mirror_name }}
+      already exists with different data. Review it before retrying.
+  when: hypershift_existing_mirror.resources | length > 0
+
+- name: Create the Assisted Service mirror before configuring the hub
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: "{{ hypershift_assisted_mirror_name }}"
+        namespace: multicluster-engine
+      data: "{{ hypershift_assisted_mirror_data }}"
+  when: hypershift_existing_mirror.resources | length == 0
+
+# An empty override annotation is read as ConfigMap "" and blocks reconciliation.
+# Remove only that key; every other annotation stays as it is.
+- name: Remove an empty Assisted Service ConfigMap override
+  vars:
+    annotations: "{{ hypershift_existing_asc.resources[0].metadata.annotations | default({}) }}"
+    override_path: "/metadata/annotations/{{ hypershift_override_annotation | replace('/', '~1') }}"
+  kubernetes.core.k8s_json_patch:
+    api_version: agent-install.openshift.io/v1beta1
+    kind: AgentServiceConfig
+    name: agent
+    patch:
+      - op: test
+        path: "{{ override_path }}"
+        value: ""
+      - op: remove
+        path: "{{ override_path }}"
+  when:
+    - hypershift_existing_asc.resources | length > 0
+    - hypershift_override_annotation in annotations
+    - annotations[hypershift_override_annotation] == ''

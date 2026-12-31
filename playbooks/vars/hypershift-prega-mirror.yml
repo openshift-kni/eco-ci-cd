@@ -1,0 +1,16 @@
+---
+hypershift_ocp_version: >-
+  {{ ocp_version_facts_major }}.{{ ocp_version_facts_minor }}
+hypershift_use_prega: >-
+  {{ hypershift_ocp_version is version(prega_min_version | default('5.1') | string, '>=') }}
+
+hypershift_assisted_mirror_name: prega-assisted-mirror
+hypershift_assisted_mirror_data:
+  # Quay uses public trust. Keep the required key even without an extra CA.
+  ca-bundle.crt: "{{ hypershift_prega_ca_bundle | default('') }}"
+  registries.conf: |
+    [[registry]]
+    location = "registry.redhat.io/multicluster-engine"
+    mirror-by-digest-only = true
+    [[registry.mirror]]
+    location = "quay.io/prega/test/multicluster-engine"

@@ -123,8 +123,9 @@
 # - arch: CPU architecture for the InfraEnv and release image (default: x86_64)
 # - base_dns_domain: base DNS domain (default: from inventory host_vars/bastion)
 # - release_age_max_days: maximum age in days for the release image (default: 10000)
-# - prega_min_version: minimum OCP major.minor for the discovery ISO to use
-#     the pre-GA mirror (default: 5.1, as in deploy-hypershift.yml)
+# - prega_min_version: minimum OCP major.minor for discovery and installation
+#     to use the pre-GA mirror (default: 5.1, as in deploy-hypershift.yml).
+#     Pre-GA workers require the hub mirror prepared by deploy-hypershift.yml.
 # - hypershift_bmc_disable_cert_verification: disable TLS verification when the
 #     BareMetalHost talks to the BMC (default: true, needed for the self-signed
 #     sushy-tools certificate).
@@ -166,15 +167,12 @@
 - name: Configure Hypershift Cluster
   hosts: bastion
   gather_facts: false
+  vars_files:
+    - vars/hypershift-prega-mirror.yml
   environment:
     K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
   vars:
     spoke_kubeconfig_folder: "/home/telcov10n/project/generated/{{ spoke_cluster_name }}/auth"
-    prega_min_version: "5.1"
-    hypershift_ocp_version: >-
-      {{ ocp_version_facts_major }}.{{ ocp_version_facts_minor }}
-    hypershift_use_prega: >-
-      {{ hypershift_ocp_version is version(prega_min_version, '>=') }}
     hypershift_mirror_registry_ref:
       name: prega-discovery-mirror
       namespace: "clusters-{{ spoke_cluster_name }}"
@@ -197,6 +195,53 @@
       # the hosted cluster, and an empty group only stands up the control plane.
       ansible.builtin.set_fact:
         hypershift_worker_nodes: "{{ groups['workers'] | default([]) | sort }}"
+
+    - name: Set OCP version facts
+      ansible.builtin.import_role:
+        name: ocp_version_facts
+      vars:
+        ocp_version_facts_release: "{{ release }}"
+        ocp_version_release_age_max_days: "{{ release_age_max_days | default(10000) | int }}"
+        ocp_version_facts_arch: "{{ arch | default('x86_64') }}"
+
+    - name: Read the discovery mirror data prepared by deploy-hypershift.yml
+      when: hypershift_use_prega | bool
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: ConfigMap
+        namespace: multicluster-engine
+        name: "{{ hypershift_assisted_mirror_name }}"
+      register: hypershift_hub_mirror
+
+    # The Agent provider owns AgentClusterInstall. Its spec can already be
+    # immutable when first observed, so validate the hub mirror before boot.
+    - name: Check the shared Assisted Service mirror before provisioning pre-GA workers
+      when:
+        - hypershift_use_prega | bool
+        - hypershift_worker_nodes | length > 0
+      block:
+        - name: Read the hub AgentServiceConfig
+          kubernetes.core.k8s_info:
+            api_version: agent-install.openshift.io/v1beta1
+            kind: AgentServiceConfig
+            name: agent
+          register: hypershift_assisted_service
+
+        - name: Require the pre-GA mirror on the management cluster
+          ansible.builtin.assert:
+            that:
+              - hypershift_assisted_service.resources | length > 0
+              - >-
+                hypershift_assisted_service.resources[0].spec.mirrorRegistryRef.name
+                | default('') == hypershift_assisted_mirror_name
+              - hypershift_hub_mirror.resources | length > 0
+              - >-
+                hypershift_hub_mirror.resources[0].data['registries.conf'] | default('') | trim
+                == hypershift_assisted_mirror_data['registries.conf'] | trim
+              - "'ca-bundle.crt' in hypershift_hub_mirror.resources[0].data"
+            fail_msg: >-
+              Configure AgentServiceConfig/agent and its pre-GA mirror with
+              deploy-hypershift.yml before provisioning workers.
 
     - name: Ensure MetalLB variables are defined
       ansible.builtin.assert:
@@ -260,14 +305,6 @@
       ansible.builtin.set_fact:
         hypershift_pull_secret: "{{ pull_secret_string }}"
       no_log: true
-
-    - name: Set OCP version facts
-      ansible.builtin.import_role:
-        name: ocp_version_facts
-      vars:
-        ocp_version_facts_release: "{{ release }}"
-        ocp_version_release_age_max_days: "{{ release_age_max_days | default(10000) | int }}"
-        ocp_version_facts_arch: "{{ arch | default('x86_64') }}"
 
     - name: Create MetalLB IPAddressPool for hosted cluster router
       kubernetes.core.k8s:
@@ -514,7 +551,9 @@
 
     # Discovery runs before the worker can inherit cluster mirror settings.
     - name: Configure the pre-GA mirror for Assisted Installer discovery images
-      when: hypershift_use_prega | bool
+      when:
+        - hypershift_use_prega | bool
+        - hypershift_hub_mirror.resources | length > 0
       kubernetes.core.k8s:
         state: present
         definition:
@@ -522,12 +561,8 @@
           kind: ConfigMap
           metadata: "{{ hypershift_mirror_registry_ref }}"
           data:
-            registries.conf: |
-              [[registry]]
-              location = "registry.redhat.io/multicluster-engine"
-              mirror-by-digest-only = true
-              [[registry.mirror]]
-              location = "quay.io/prega/test/multicluster-engine"
+            registries.conf: "{{ hypershift_hub_mirror.resources[0].data['registries.conf'] }}"
+            ca-bundle.crt: "{{ hypershift_hub_mirror.resources[0].data['ca-bundle.crt'] }}"
 
     - name: Create Hypershift InfraEnv
       kubernetes.core.k8s:
@@ -542,7 +577,8 @@
             cpuArchitecture: "{{ arch | default('x86_64') }}"
             mirrorRegistryRef: >-
               {{ hypershift_mirror_registry_ref
-                 if hypershift_use_prega | bool else omit }}
+                 if hypershift_use_prega | bool and hypershift_hub_mirror.resources | length > 0
+                 else omit }}
             pullSecretRef:
               name: "{{ spoke_cluster_name }}-pull-secret"
             sshAuthorizedKey: "{{ hypershift_ssh_public_key }}"

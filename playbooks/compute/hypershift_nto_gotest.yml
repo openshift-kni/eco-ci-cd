@@ -84,6 +84,11 @@
         dest: "{{ gotest_dir }}"
         version: "release-{{ ocp_version }}"
 
+    - name: Set Container namespace
+      ansible.builtin.set_fact:
+        container_image_namespace: "{{ 'openshift5' if ocp_version is version('5.0', '>=') else 'openshift4' }}"
+
+
     - name: Create Go test script
       ansible.builtin.copy:
         dest: "{{ gotest_dir }}/run_gotests.sh"
@@ -95,7 +100,7 @@
           export KUBECONFIG="{{ kubeconfig }}"
           export PERF_TEST_PROFILE=performance
           export IMAGE_REGISTRY="registry.stage.redhat.io/"
-          export CNF_TESTS_IMAGE=openshift5/cnf-tests-rhel9:v{{ ocp_version }}
+          export CNF_TESTS_IMAGE={{ container_image_namespace }}/cnf-tests-rhel9:v{{ ocp_version }}
           export NTO_IMAGE="{{ nto_image }}"
           export BUSY_CPUS_IMAGE=${CNF_TESTS_IMAGE}
           export TEST_FOLDER_PATH='test/e2e/performanceprofile/functests'

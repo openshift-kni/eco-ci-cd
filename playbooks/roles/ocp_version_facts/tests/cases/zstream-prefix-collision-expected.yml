@@ -1,0 +1,22 @@
+---
+# Regression guard for prefix collisions: a three-part short
+# release must resolve to that exact tag name, not a newer z-stream whose name
+# extends the same prefix (e.g. 4.22.2 vs 4.22.28).
+ocp_version_facts_release: "4.22.2"
+ocp_version_facts_query:
+  name: "4.22.2"
+  pullSpec: "quay.io/openshift-release-dev/ocp-release:4.22.2-x86_64"
+  downloadURL: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/4.22.2"
+image_age_days: 5
+
+expected_facts:
+  ocp_version_facts_pull_spec: "quay.io/openshift-release-dev/ocp-release:4.22.2-x86_64"
+  ocp_version_facts_parsed_release: "4.22.2"
+  ocp_version_facts_major: "4"
+  ocp_version_facts_minor: "22"
+  ocp_version_facts_z_stream: "2"
+  ocp_version_facts_release_type: "stable"
+  ocp_version_facts_oc_client_pull_link: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/4.22.2/openshift-client-linux-4.22.2.tar.gz"
+
+expected_undefined_facts:
+  - ocp_version_facts_dev_version

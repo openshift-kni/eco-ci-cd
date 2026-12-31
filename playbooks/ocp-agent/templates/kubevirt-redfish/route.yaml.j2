@@ -1,0 +1,24 @@
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: kubevirt-redfish
+  namespace: {{ redfish_namespace }}
+  labels:
+    app.kubernetes.io/name: kubevirt-redfish
+    app.kubernetes.io/component: server
+    app.kubernetes.io/managed-by: ansible
+spec:
+{% if redfish_route.host %}
+  host: {{ redfish_route.host }}
+{% endif %}
+  port:
+    targetPort: http
+  to:
+    kind: Service
+    name: kubevirt-redfish
+    weight: 100
+  tls:
+    termination: {{ redfish_route.tls.termination }}
+    insecureEdgeTerminationPolicy: {{ redfish_route.tls.insecure_edge_termination_policy }}
+

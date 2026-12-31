@@ -6,3 +6,5 @@ inventory*
 *__pycache__*
 **/collections
 **/.ansible
+/playbooks/ocp-agent/dist/
+/pull-secret.json

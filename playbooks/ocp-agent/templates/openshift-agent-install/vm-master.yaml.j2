@@ -1,0 +1,97 @@
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: {{ vm_name }}
+  namespace: {{ ocp_vm_namespace }}
+  labels:
+    app: openshift-master
+    cluster: {{ ocp_cluster_name }}
+    redfish-enabled: "true"
+    role: "{{ vm_role }}"
+{% if vm_is_rendezvous %}
+    rendezvous: "true"
+{% endif %}
+spec:
+  runStrategy: {{ vm_run_strategy | default('Halted') }}  # Manual for API control, Once for rendezvous initial boot
+  template:
+    metadata:
+      labels:
+        kubevirt.io/domain: {{ vm_name }}
+        app: openshift-master
+        cluster: {{ ocp_cluster_name }}
+        redfish-enabled: "true"
+    spec:
+      domain:
+        rebootPolicy: Terminate
+        cpu:
+          cores: {{ ocp_master_vm.cores }}
+          sockets: 1
+          threads: 1
+        memory:
+          guest: {{ ocp_master_vm.memory }}
+        devices:
+          disks:
+            - name: rootdisk
+              disk:
+                bus: virtio
+              bootOrder: 1  # Default boot from disk - Redfish BootSourceOverrideEnabled: Once for CD boot
+            - name: cloudinitdisk
+              disk:
+                bus: virtio
+          interfaces:
+            - name: physnet
+              bridge: {}
+              macAddress: "{{ vm_mac_address }}"
+        machine:
+          type: q35
+        resources:
+          requests:
+            memory: {{ ocp_master_vm.memory }}
+      networks:
+        - name: physnet
+          multus:
+            networkName: {{ ocp_physical_network.namespace | default('default') }}/{{ ocp_physical_network.name | default('physnet') }}
+      # Readiness probe: run nodeReady.sh inside the guest through the QEMU guest
+      # agent to confirm the node OS, etcd member, and kubelet are healthy. The
+      # script is installed by the 99-qemu-agent-master MachineConfig. The
+      # hosting cluster uses the probe result (together with the
+      # PodDisruptionBudget) to avoid draining another node until the previously
+      # affected control plane VM is healthy again, preserving etcd quorum.
+      readinessProbe:
+        exec:
+          command:
+            - /usr/local/bin/nodeReady.sh
+        initialDelaySeconds: 300
+        periodSeconds: 10
+        failureThreshold: 10
+      terminationGracePeriodSeconds: 180
+      volumes:
+        - name: rootdisk
+          dataVolume:
+            name: {{ vm_name }}-rootdisk
+        - name: cloudinitdisk
+          cloudInitNoCloud:
+            userData: |
+              #cloud-config
+              hostname: {{ vm_name }}
+              user: core
+              ssh_authorized_keys:
+{% for key in ocp_ssh_authorized_keys %}
+                - {{ key }}
+{% endfor %}
+  dataVolumeTemplates:
+    - metadata:
+        name: {{ vm_name }}-rootdisk
+      spec:
+        storage:
+          accessModes:
+            - ReadWriteOnce
+          volumeMode: {{ ocp_volume_mode | default('Block') }}
+          resources:
+            requests:
+              storage: {{ ocp_master_vm.disk_size }}
+          storageClassName: {{ ocp_storage_class }}
+        source:
+          blank: {}
+

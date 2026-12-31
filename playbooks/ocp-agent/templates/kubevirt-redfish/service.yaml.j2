@@ -1,0 +1,21 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubevirt-redfish
+  namespace: {{ redfish_namespace }}
+  labels:
+    app.kubernetes.io/name: kubevirt-redfish
+    app.kubernetes.io/component: server
+    app.kubernetes.io/managed-by: ansible
+spec:
+  type: {{ redfish_service.type }}
+  ports:
+    - name: http
+      port: {{ redfish_service.port }}
+      targetPort: {{ redfish_service.target_port }}
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: kubevirt-redfish
+    app.kubernetes.io/component: server
+

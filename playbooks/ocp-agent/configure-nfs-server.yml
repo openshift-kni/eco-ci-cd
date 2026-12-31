@@ -1,0 +1,85 @@
+---
+- name: Add managed NFS export host to the in-memory inventory
+  hosts: bastion
+  gather_facts: false
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+  tasks:
+    - name: Require NFS host details when managing its export
+      ansible.builtin.assert:
+        that:
+          - nfs_server_host | length > 0
+          - nfs_server_address | length > 0
+          - nfs_server_export_path | length > 0
+          - nfs_allowed_clients | default('') | length > 0
+        fail_msg: >-
+          Set nfs_server_host, nfs_server_address, nfs_server_export_path, and
+          nfs_allowed_clients before enabling nfs_server_manage.
+      when: nfs_server_manage | bool
+      tags: [nfs]
+
+    - name: Add the NFS export host
+      ansible.builtin.add_host:
+        name: managed-nfs-server
+        groups: managed_nfs_hosts
+        ansible_host: "{{ nfs_server_host }}"
+        ansible_user: "{{ nfs_server_user }}"
+        ansible_ssh_private_key_file: "{{ nfs_server_ssh_private_key_file }}"
+        ansible_become: true
+      when: nfs_server_manage | bool
+      tags: [nfs]
+
+- name: Configure the NFS export host when explicitly enabled
+  hosts: managed_nfs_hosts
+  gather_facts: false
+  become: true
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+  tasks:
+    - name: Install NFS server packages
+      ansible.builtin.package:
+        name: nfs-utils
+        state: present
+      tags: [nfs]
+
+    - name: Create NFS export directory
+      ansible.builtin.file:
+        path: "{{ nfs_server_export_path }}"
+        state: directory
+        owner: nobody
+        group: nobody
+        mode: "0777"
+      tags: [nfs]
+
+    - name: Configure NFS export for the cluster node subnet
+      ansible.builtin.lineinfile:
+        path: /etc/exports.d/redfish.exports
+        create: true
+        mode: "0644"
+        regexp: "^{{ nfs_server_export_path | regex_escape }}\\s"
+        line: >-
+          {{ nfs_server_export_path }} {{ nfs_allowed_clients }}(rw,sync,no_subtree_check,no_root_squash)
+      notify: Reload NFS exports
+      tags: [nfs]
+
+    - name: Enable and start NFS server
+      ansible.builtin.service:
+        name: nfs-server
+        enabled: true
+        state: started
+      tags: [nfs]
+
+    - name: Ensure NFS is allowed through firewalld when firewalld is active
+      ansible.posix.firewalld:
+        service: nfs
+        permanent: true
+        immediate: true
+        state: enabled
+      failed_when: false
+      tags: [nfs]
+
+  handlers:
+    - name: Reload NFS exports
+      ansible.builtin.command:
+        cmd: exportfs -ra
+      changed_when: true

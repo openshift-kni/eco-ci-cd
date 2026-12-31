@@ -1,0 +1,261 @@
+---
+# Site profile for the already-installed KNI-QE-53 hosting cluster and the
+# vcp01 target cluster. Secrets and private credentials are supplied through
+# environment variables or Ansible extra vars, never stored in this file.
+
+skip_ssl_verify: false
+hosting_kubeconfig: "{{ lookup('env', 'HOST_KUBECONFIG') | default(lookup('env', 'KUBECONFIG') | default('~/.kube/config', true), true) }}"
+ocp_agent_remote_root: "{{ lookup('env', 'OCP_AGENT_REMOTE_ROOT') | default('/home/telcov10n/project/ocp-agent', true) }}"
+hosting_kubeconfig_remote_path: "{{ ocp_agent_remote_root }}/secrets/hosting.kubeconfig"
+ocp_pull_secret_remote_path: "{{ ocp_agent_remote_root }}/secrets/pull-secret.json"
+ocp_agent_remote_dist_dir: "{{ ocp_agent_remote_root }}/dist"
+ocp_agent_remote_bin_dir: "{{ ocp_agent_remote_dist_dir }}/bin"
+kubeconfig_path: "{{ hosting_kubeconfig }}"
+openshift_version: "5.0"
+hosting_ocp_minor_expected: "5.0"
+
+# OCP/CNV relationship from cnv-version-mapping.csv, limited to release lines
+# used by this workflow. Extend deliberately when adding another OCP release.
+ocp_cnv_version_mapping:
+  "4.18": "4.18"
+  "4.19": "4.19"
+  "4.20": "4.20"
+  "4.21": "4.21"
+  "4.22": "4.22"
+  "5.0": "5.0"
+  "5.1": "5.1"
+
+# Production is the default. Select nightly explicitly with
+# -e cnv_catalog_mode=nightly.
+cnv_catalog_mode: production
+cnv_catalog_name: cnv-nightly-catalog-source
+cnv_nightly_catalog_image: quay.io/openshift-cnv/nightly-catalog
+cnv_catalog_poll_interval: 8h
+cnv_namespace: openshift-cnv
+cnv_operator_group_name: kubevirt-hyperconverged-group
+cnv_subscription_name: hco-operatorhub
+cnv_package_name: kubevirt-hyperconverged
+cnv_package_manifest_namespace: openshift-cnv
+cnv_hyperconverged_name: kubevirt-hyperconverged
+cnv_install_plan_approval: Automatic
+
+# Existing hosting cluster has LVMS and CNV installed. Reconcile/adopt by
+# default; explicit install variables are required for fresh cluster setup.
+hosting_prerequisite_mode: adopt-existing
+lvms_namespace: openshift-storage
+lvms_subscription_name: lvms-operator
+lvms_package_name: lvms-operator
+lvms_operator_group_name: lvms-operator-group
+lvms_operator_channel: stable-5.0
+lvms_cluster_name: lvms-cluster
+lvms_device_paths: []
+lvms_allow_device_initialization: false
+vm_storage_class: lvms-vg1
+
+# StorageClass/provisioner. NFS server details are required to create these
+# resources on a fresh cluster. Set the actual export host/path in this profile
+# once confirmed; an existing redfish-nfs StorageClass can be adopted meanwhile.
+nfs_server_address: ""
+nfs_server_export_path: ""
+nfs_export_dir: "{{ nfs_server_export_path }}"
+nfs_server_manage: false
+nfs_server_host: ""
+nfs_server_user: telcov10n
+nfs_allowed_clients: ""
+nfs_server_ssh_private_key_file: "{{ lookup('env', 'NFS_SSH_PRIVATE_KEY_FILE') | default(lookup('env', 'SSH_PRIVATE_KEY_FILE'), true) }}"
+nfs_provisioner_namespace: nfs-redfish
+nfs_provisioner_name: redfish.io/nfs
+nfs_provisioner_image: registry.k8s.io/sig-storage/nfs-subdir-external-provisioner:v4.0.2
+nfs_storage_class: redfish-nfs
+nfs_reclaim_policy: Delete
+
+# physnet already maps to br-ex on this cluster. The VLAN value is a site
+# reference only: VLAN tagging must already be provided by the br-ex uplink or
+# switch configuration; this localnet policy does not add a VLAN tag.
+physnet_name: physnet
+physnet_namespace: default
+physnet_bridge: br-ex
+physnet_vlan_id: 416
+
+# Target cluster identity and static machine network. IT owns all DNS records.
+ocp_cluster_name: vcp01
+ocp_base_domain: telcov10n.eng.rdu2.dc.redhat.com
+ocp_version: 5.0.4
+openshift_version_agent: "{{ ocp_version }}"
+ocp_cluster_domain: "{{ ocp_cluster_name }}.{{ ocp_base_domain }}"
+ocp_machine_network_cidr: 10.6.159.0/24
+ocp_machine_network_gateway: 10.6.159.254
+ocp_dns_servers:
+  - 10.6.159.136
+  - 10.6.159.141
+ocp_api_vip: 10.6.159.145
+ocp_ingress_vip: 10.6.159.148
+ocp_dns_expected_records:
+  - name: api.vcp01.telcov10n.eng.rdu2.dc.redhat.com
+    address: 10.6.159.145
+  - name: api-int.vcp01.telcov10n.eng.rdu2.dc.redhat.com
+    address: 10.6.159.145
+  - name: vcp01-master-01.vcp01.telcov10n.eng.rdu2.dc.redhat.com
+    address: 10.6.159.142
+  - name: vcp02-master-02.vcp01.telcov10n.eng.rdu2.dc.redhat.com
+    address: 10.6.159.143
+  - name: vcp03-master-03.vcp01.telcov10n.eng.rdu2.dc.redhat.com
+    address: 10.6.159.144
+  - name: console-openshift-console.apps.vcp01.telcov10n.eng.rdu2.dc.redhat.com
+    address: 10.6.159.148
+  - name: wildcard-check.apps.vcp01.telcov10n.eng.rdu2.dc.redhat.com
+    address: 10.6.159.148
+ocp_pull_secret_path: "{{ lookup('env', 'OCP_PULL_SECRET_PATH') | default(playbook_dir ~ '/../../pull-secret.json', true) }}"
+ocp_ssh_public_key_file: "{{ lookup('env', 'OCP_SSH_PUBLIC_KEY_FILE') }}"
+ocp_ssh_public_key: "{{ lookup('file', ocp_ssh_public_key_file, errors='ignore') | default('') }}"
+ocp_ssh_additional_keys: []
+ocp_ssh_authorized_keys: "{{ ([ocp_ssh_public_key] if ocp_ssh_public_key else []) + ocp_ssh_additional_keys }}"
+ocp_cluster_network_cidr: 10.128.0.0/14
+ocp_cluster_network_prefix: 23
+ocp_service_network_cidr: 172.31.0.0/16
+ocp_master_count: 3
+ocp_master_replicas: 3
+ocp_worker_replicas: 0
+ocp_master_vm:
+  memory: 32Gi
+  cores: 8
+  disk_size: 120Gi
+ocp_masters:
+  - name: vcp01-master-01
+    ip_address: 10.6.159.142
+    role: master
+    is_rendezvous: true
+  - name: vcp02-master-02
+    ip_address: 10.6.159.143
+    role: master
+    is_rendezvous: false
+  - name: vcp03-master-03
+    ip_address: 10.6.159.144
+    role: master
+    is_rendezvous: false
+ocp_master_fixed_macs:
+  - "52:54:00:03:00:01"
+  - "52:54:00:03:00:02"
+  - "52:54:00:03:00:03"
+ocp_vm_namespace: openshift-install
+ocp_vm_network: default
+ocp_physical_network:
+  name: physnet
+  namespace: default
+  ipv4_only: true
+ocp_storage_class: lvms-vg1
+ocp_volume_mode: Block
+ocp_boot_container_disk: quay.io/containerdisks/fedora:40
+ocp_vm_labels:
+  app: openshift-master
+  cluster: "{{ ocp_cluster_name }}"
+  redfish-enabled: "true"
+ocp_platform: none
+ocp_external_load_balancer: false
+ocp_install_dir: "{{ ocp_agent_remote_dist_dir }}/openshift-install-{{ ocp_cluster_name }}"
+
+# HTTP ISO publishing on the existing bastion http_store container.
+agent_iso_http_host: 10.6.159.141
+agent_iso_http_port: 8081
+agent_iso_http_dir: /opt/http_store/data
+agent_iso_http_url: "http://{{ agent_iso_http_host }}:{{ agent_iso_http_port }}/agent.x86_64.iso"
+agent_iso_probe_image: registry.access.redhat.com/ubi9/ubi:latest
+
+# NFS host maintenance is optional. Leaving it empty skips direct export
+# cleanup; Redfish PVC creation still uses the configured StorageClass.
+nfs_maintenance_host: ""
+nfs_maintenance_user: telcov10n
+nfs_maintenance_ssh_private_key_file: "{{ lookup('env', 'NFS_SSH_PRIVATE_KEY_FILE') | default(lookup('env', 'SSH_PRIVATE_KEY_FILE'), true) }}"
+
+# kubevirt-redfish deployment. The image is resolved from the selected CNV CSV
+# relatedImages where available; otherwise pass -e kubevirt_redfish_image=<digest>.
+redfish_namespace: kubevirt-redfish
+kubevirt_redfish_image: ""
+redfish_deployment:
+  replicas: 1
+  container_name: kubevirt-redfish
+  resources:
+    requests:
+      memory: 512Mi
+      cpu: 100m
+    limits:
+      memory: 2Gi
+      cpu: 500m
+redfish_service:
+  enabled: true
+  type: ClusterIP
+  port: 8443
+  target_port: 8443
+redfish_route:
+  enabled: true
+  host: ""
+  tls:
+    termination: edge
+    insecure_edge_termination_policy: Redirect
+redfish_rbac:
+  enabled: true
+  service_account_name: kubevirt-redfish
+  cluster_role_name: kubevirt-redfish-role
+  cluster_role_binding_name: kubevirt-redfish-binding
+redfish_server:
+  host: 0.0.0.0
+  port: 8443
+  system_id_convention: enhanced
+  tls:
+    enabled: false
+redfish_chassis:
+  - name: default
+    namespace: default
+    service_account: kubevirt-redfish
+    description: Default KubeVirt chassis
+    vm_selector:
+      labels:
+        redfish-enabled: "true"
+redfish_additional_chassis:
+  - name: "{{ ocp_cluster_name }}"
+    namespace: "{{ ocp_vm_namespace }}"
+    service_account: kubevirt-redfish
+    description: "OpenShift {{ ocp_cluster_name }} target masters"
+    vm_selector:
+      labels:
+        redfish-enabled: "true"
+        cluster: "{{ ocp_cluster_name }}"
+redfish_authentication:
+  users:
+    - username: admin
+      password: "{{ lookup('env', 'KUBEVIRT_REDFISH_PASSWORD') }}"
+      chassis:
+        - default
+redfish_kubevirt:
+  api_version: v1
+  timeout: 30
+  allow_insecure_tls: true
+redfish_datavolume:
+  storage_size: 3Gi
+  allow_insecure_tls: true
+  storage_class: redfish-nfs
+  volume_mode: Filesystem
+  vm_update_timeout: 2m
+  iso_download_timeout: 30m
+  helper_image: registry.access.redhat.com/ubi8/ubi-minimal:latest
+redfish_security_context:
+  run_as_non_root: true
+  allow_privilege_escalation: false
+  capabilities_drop:
+    - ALL
+redfish_env:
+  CONFIG_PATH: /app/config/config.yaml
+  LOG_LEVEL: info
+  REDFISH_LOG_LEVEL: INFO
+  REDFISH_LOGGING_ENABLED: "true"
+
+redfish_base_url: https://kubevirt-redfish-kubevirt-redfish.apps.kni-qe-53.telcov10n.eng.rdu2.dc.redhat.com
+redfish_verify_ssl: false
+redfish_user: admin
+redfish_password: "{{ lookup('env', 'KUBEVIRT_REDFISH_PASSWORD') }}"
+ocp_bmc:
+  enabled: true
+  url: "{{ redfish_base_url }}"
+  username: admin
+  password: "{{ redfish_password }}"
+  insecure: true

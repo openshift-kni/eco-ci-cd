@@ -1,0 +1,561 @@
+---
+- name: Cleanup OpenShift VMs (use with --tags cleanup)
+  hosts: bastion
+  gather_facts: false
+  become: false
+  vars:
+    kubeconfig: "{{ hosting_kubeconfig_remote_path }}"
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  pre_tasks:
+    - name: Stage hosting cluster credentials on bastion
+      ansible.builtin.import_tasks: tasks/stage-runner-assets.yml
+      tags: [always]
+
+  tasks:
+    - name: Delete master VMs
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: absent
+        api_version: kubevirt.io/v1
+        kind: VirtualMachine
+        name: "{{ item.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop: "{{ ocp_masters }}"
+      tags:
+        - never
+        - cleanup
+
+    - name: Delete SSH services
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: absent
+        api_version: v1
+        kind: Service
+        name: "{{ item.name }}-ssh"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop: "{{ ocp_masters }}"
+      tags:
+        - never
+        - cleanup
+
+    # =========================================================================
+    # RECOVERY: a previous cleanup may have force-finalized the namespace
+    # while content was still present, which orphans every object left with
+    # a finalizer (controllers refuse to finalize objects in a namespace
+    # that no longer exists). If the namespace is missing but objects
+    # remain, recreate it so the normal cleanup flow below can remove them.
+    # =========================================================================
+    - name: Check if cleanup namespace exists
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: v1
+        kind: Namespace
+        name: "{{ ocp_vm_namespace }}"
+      register: cleanup_namespace_state
+      tags:
+        - never
+        - cleanup
+
+    - name: List orphaned content (namespace missing)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: "{{ item.api_version }}"
+        kind: "{{ item.kind }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop:
+        - api_version: kubevirt.io/v1
+          kind: VirtualMachine
+        - api_version: kubevirt.io/v1
+          kind: VirtualMachineInstance
+        - api_version: v1
+          kind: PersistentVolumeClaim
+        - api_version: cdi.kubevirt.io/v1beta1
+          kind: DataVolume
+      register: orphaned_content
+      when: cleanup_namespace_state.resources | default([]) | length == 0
+      tags:
+        - never
+        - cleanup
+
+    - name: Recreate namespace to unblock cleanup of orphaned content
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        api_version: v1
+        kind: Namespace
+        name: "{{ ocp_vm_namespace }}"
+      when:
+        - cleanup_namespace_state.resources | default([]) | length == 0
+        - orphaned_content.results | default([]) | selectattr('resources', 'defined') | map(attribute='resources') | flatten | list | length > 0
+      tags:
+        - never
+        - cleanup
+
+    # =========================================================================
+    # WORKLOADS: deleting a VM only *starts* a graceful guest shutdown (180s
+    # grace period per master). The namespace must not be deleted until the
+    # VMIs are actually gone; force-finalizing it earlier orphans whatever
+    # is left behind. Catch every VM in the namespace (masters, probe VM,
+    # workers from playbook 06), wait out the shutdown, then force-remove
+    # anything still stuck on kubevirt finalizers.
+    # =========================================================================
+    - name: List all VMs remaining in namespace
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: kubevirt.io/v1
+        kind: VirtualMachine
+        namespace: "{{ ocp_vm_namespace }}"
+      register: cleanup_leftover_vms
+      tags:
+        - never
+        - cleanup
+
+    - name: Delete leftover VMs (probe VM, workers from playbook 06, etc.)
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: absent
+        api_version: kubevirt.io/v1
+        kind: VirtualMachine
+        name: "{{ item.metadata.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop: "{{ cleanup_leftover_vms.resources | default([]) }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      tags:
+        - never
+        - cleanup
+
+    - name: Wait for VMIs to be deleted (graceful guest shutdown)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: kubevirt.io/v1
+        kind: VirtualMachineInstance
+        namespace: "{{ ocp_vm_namespace }}"
+      register: cleanup_vmis
+      until: (cleanup_vmis.resources | default([])) | length == 0
+      retries: 60
+      delay: 10
+      failed_when: false
+      tags:
+        - never
+        - cleanup
+
+    - name: List VMs and VMIs still stuck after shutdown timeout
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: "{{ item.api_version }}"
+        kind: "{{ item.kind }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop:
+        - api_version: kubevirt.io/v1
+          kind: VirtualMachine
+        - api_version: kubevirt.io/v1
+          kind: VirtualMachineInstance
+      register: stuck_vm_objects
+      when: cleanup_vmis is failed or (cleanup_vmis.resources | default([]) | length > 0)
+      tags:
+        - never
+        - cleanup
+
+    - name: Remove finalizers from stuck VMs and VMIs
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        api_version: "{{ item.0.item.api_version }}"
+        kind: "{{ item.0.item.kind }}"
+        name: "{{ item.1.metadata.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+        definition:
+          metadata:
+            finalizers: []
+        merge_type: merge
+      loop: "{{ stuck_vm_objects.results | default([]) | selectattr('resources', 'defined') | subelements('resources') | list }}"
+      loop_control:
+        label: "{{ item.0.item.kind }}/{{ item.1.metadata.name }}"
+      when: stuck_vm_objects.results | default([]) | length > 0
+      tags:
+        - never
+        - cleanup
+
+    - name: Delete stuck VMs and VMIs after finalizer removal
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: absent
+        api_version: "{{ item.0.item.api_version }}"
+        kind: "{{ item.0.item.kind }}"
+        name: "{{ item.1.metadata.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop: "{{ stuck_vm_objects.results | default([]) | selectattr('resources', 'defined') | subelements('resources') | list }}"
+      loop_control:
+        label: "{{ item.0.item.kind }}/{{ item.1.metadata.name }}"
+      when: stuck_vm_objects.results | default([]) | length > 0
+      tags:
+        - never
+        - cleanup
+
+    # =========================================================================
+    # STORAGE: PVCs created from dataVolumeTemplates do NOT inherit the VM
+    # labels, and the kubevirt-redfish bootiso PVCs are not owned by the VMs
+    # at all, so a label-selector delete matches nothing. List every PVC and
+    # DataVolume in the namespace and delete them by name.
+    # =========================================================================
+    - name: List all PVCs in namespace
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: v1
+        kind: PersistentVolumeClaim
+        namespace: "{{ ocp_vm_namespace }}"
+      register: cleanup_pvcs
+      tags:
+        - never
+        - cleanup
+
+    - name: Delete all PVCs in namespace
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: absent
+        api_version: v1
+        kind: PersistentVolumeClaim
+        name: "{{ item.metadata.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop: "{{ cleanup_pvcs.resources | default([]) }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      tags:
+        - never
+        - cleanup
+
+    - name: List all DataVolumes in namespace
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: cdi.kubevirt.io/v1beta1
+        kind: DataVolume
+        namespace: "{{ ocp_vm_namespace }}"
+      register: cleanup_dvs
+      tags:
+        - never
+        - cleanup
+
+    - name: Delete all DataVolumes in namespace
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: absent
+        api_version: cdi.kubevirt.io/v1beta1
+        kind: DataVolume
+        name: "{{ item.metadata.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop: "{{ cleanup_dvs.resources | default([]) }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      tags:
+        - never
+        - cleanup
+
+    - name: Wait for PVCs to be deleted
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: v1
+        kind: PersistentVolumeClaim
+        namespace: "{{ ocp_vm_namespace }}"
+      register: cleanup_pvc_wait
+      until: (cleanup_pvc_wait.resources | default([])) | length == 0
+      retries: 30
+      delay: 10
+      failed_when: false
+      tags:
+        - never
+        - cleanup
+
+    - name: List PVCs stuck on finalizers
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: v1
+        kind: PersistentVolumeClaim
+        namespace: "{{ ocp_vm_namespace }}"
+      register: stuck_pvcs
+      when: (cleanup_pvc_wait.resources | default([])) | length > 0
+      tags:
+        - never
+        - cleanup
+
+    - name: Remove finalizers from stuck PVCs
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        api_version: v1
+        kind: PersistentVolumeClaim
+        name: "{{ item.metadata.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+        definition:
+          metadata:
+            finalizers: []
+        merge_type: merge
+      loop: "{{ stuck_pvcs.resources | default([]) }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      when: stuck_pvcs.resources | default([]) | length > 0
+      tags:
+        - never
+        - cleanup
+
+    - name: Delete namespace
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: absent
+        api_version: v1
+        kind: Namespace
+        name: "{{ ocp_vm_namespace }}"
+      tags:
+        - never
+        - cleanup
+
+    - name: Wait for namespace deletion (first attempt)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: v1
+        kind: Namespace
+        name: "{{ ocp_vm_namespace }}"
+      register: ns_check
+      until: (ns_check.resources | default([])) | length == 0
+      retries: 30
+      delay: 10
+      failed_when: false
+      tags:
+        - never
+        - cleanup
+
+    # =========================================================================
+    # If the namespace hangs in Terminating, strip the finalizers from the
+    # objects that block it (NADs, VMs, VMIs, DataVolumes, PVCs, pods) BEFORE
+    # resorting to clearing the namespace finalizers below. Force-finalizing
+    # a namespace that still has content orphans that content permanently.
+    # =========================================================================
+    - name: List remaining content in terminating namespace
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: "{{ item.api_version }}"
+        kind: "{{ item.kind }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop:
+        - api_version: k8s.cni.cncf.io/v1
+          kind: NetworkAttachmentDefinition
+        - api_version: kubevirt.io/v1
+          kind: VirtualMachine
+        - api_version: kubevirt.io/v1
+          kind: VirtualMachineInstance
+        - api_version: cdi.kubevirt.io/v1beta1
+          kind: DataVolume
+        - api_version: v1
+          kind: PersistentVolumeClaim
+        - api_version: v1
+          kind: Pod
+      register: terminating_ns_content
+      when: (ns_check.resources | default([])) | length > 0
+      tags:
+        - never
+        - cleanup
+
+    - name: Remove finalizers from remaining content
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: present
+        api_version: "{{ item.0.item.api_version }}"
+        kind: "{{ item.0.item.kind }}"
+        name: "{{ item.1.metadata.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+        definition:
+          metadata:
+            finalizers: []
+        merge_type: merge
+      loop: "{{ terminating_ns_content.results | default([]) | selectattr('resources', 'defined') | subelements('resources') | list }}"
+      loop_control:
+        label: "{{ item.0.item.kind }}/{{ item.1.metadata.name }}"
+      when: (ns_check.resources | default([])) | length > 0
+      tags:
+        - never
+        - cleanup
+
+    - name: Delete remaining content
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        state: absent
+        api_version: "{{ item.0.item.api_version }}"
+        kind: "{{ item.0.item.kind }}"
+        name: "{{ item.1.metadata.name }}"
+        namespace: "{{ ocp_vm_namespace }}"
+      loop: "{{ terminating_ns_content.results | default([]) | selectattr('resources', 'defined') | subelements('resources') | list }}"
+      loop_control:
+        label: "{{ item.0.item.kind }}/{{ item.1.metadata.name }}"
+      when: (ns_check.resources | default([])) | length > 0
+      tags:
+        - never
+        - cleanup
+
+    - name: Force remove namespace finalizers if still stuck (last resort)
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ ocp_agent_remote_bin_dir }}/oc get ns {{ ocp_vm_namespace }} -o json |
+        jq '.spec.finalizers = []' |
+        {{ ocp_agent_remote_bin_dir }}/oc replace --raw "/api/v1/namespaces/{{ ocp_vm_namespace }}/finalize" -f -
+      args:
+        executable: /bin/bash
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      changed_when: true
+      when: ns_check.resources | default([]) | length > 0
+      tags:
+        - never
+        - cleanup
+
+    - name: Wait for namespace deletion (final)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        validate_certs: "{{ not (skip_ssl_verify | default(true)) }}"
+        api_version: v1
+        kind: Namespace
+        name: "{{ ocp_vm_namespace }}"
+      register: ns_final_check
+      until: (ns_final_check.resources | default([])) | length == 0
+      retries: 30
+      delay: 10
+      failed_when: false
+      tags:
+        - never
+        - cleanup
+
+    - name: Remove install directory
+      ansible.builtin.file:
+        path: "{{ ocp_install_dir }}"
+        state: absent
+      tags:
+        - never
+        - cleanup
+
+    - name: Add optional NFS host to inventory for export cleanup
+      ansible.builtin.add_host:
+        name: nfs-server-cleanup
+        ansible_host: "{{ nfs_maintenance_host }}"
+        ansible_port: 22
+        ansible_user: "{{ nfs_maintenance_user }}"
+        ansible_ssh_private_key_file: "{{ nfs_maintenance_ssh_private_key_file }}"
+        ansible_ssh_common_args: '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+      when: nfs_maintenance_host | default('') | length > 0
+      tags:
+        - never
+        - cleanup
+
+    - name: Skip NFS cleanup when no maintenance host is configured
+      ansible.builtin.debug:
+        msg: "No NFS maintenance host configured — skipping direct export cleanup"
+      when: "'nfs-server-cleanup' not in groups.get('all', [])"
+      tags:
+        - never
+        - cleanup
+
+# =============================================================================
+# CLEAN NFS EXPORT ON OPTIONAL NFS MAINTENANCE HOST
+# =============================================================================
+- name: Remove stale boot ISO directories from NFS export
+  hosts: nfs-server-cleanup
+  gather_facts: false
+  become: true
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  tasks:
+    - name: Remove stale boot ISO directories from this cluster's NFS export
+      ansible.builtin.raw: >-
+        export_path={{ (nfs_export_dir ~ '/' ~ ocp_vm_namespace) | quote }};
+        if [ -d "$export_path" ]; then
+          rm -rf -- "$export_path" && echo "Removed stale boot ISO tree: $export_path";
+        fi
+      register: nfs_bootiso_cleanup
+      changed_when: "'Removed stale boot ISO tree:' in nfs_bootiso_cleanup.stdout"
+      when: nfs_maintenance_host | default('') | length > 0
+      tags:
+        - never
+        - cleanup
+
+
+# =============================================================================
+# CLEAN ONLY THIS CLUSTER'S AGENT ISO FROM THE BASTION
+# =============================================================================
+- name: Remove Agent ISO from bastion HTTP store
+  hosts: bastion
+  gather_facts: false
+  become: true
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  tasks:
+    - name: Remove this cluster's Agent ISO
+      ansible.builtin.file:
+        path: "{{ agent_iso_http_dir }}/agent.x86_64.iso"
+        state: absent
+      tags:
+        - never
+        - cleanup
+
+
+# =============================================================================
+# CLEANUP SUMMARY
+# =============================================================================
+- name: Cleanup summary
+  hosts: bastion
+  gather_facts: false
+  become: false
+  vars_files:
+    - "{{ playbook_dir }}/../../inventories/ocp-agent/profiles/kni-qe-53.yml"
+
+  tasks:
+    - name: Cleanup complete
+      ansible.builtin.debug:
+        msg: |
+          ============================================================
+          CLEANUP COMPLETE
+          ============================================================
+
+          OpenShift cluster '{{ ocp_cluster_name }}' resources have been cleaned up:
+            ✓ VMs deleted
+            ✓ Services deleted
+            ✓ PVCs deleted
+            ✓ Namespace '{{ ocp_vm_namespace }}' deleted
+            ✓ Installation directory removed
+            ✓ ISO files removed from HTTP server
+            ✓ Stale boot ISO directories removed from NFS export
+
+          To start a fresh installation, run:
+
+            ansible-playbook deploy_openshift_agent_cluster.yml \
+              -e "kubeconfig_path={{ kubeconfig_path | default('kubeconfig') }}" \
+              --tags namespace,vm,dns,redfish,config,install
+
+          ============================================================
+      tags:
+        - never
+        - cleanup

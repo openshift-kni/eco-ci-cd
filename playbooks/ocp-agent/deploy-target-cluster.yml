@@ -1,0 +1,5 @@
+---
+- name: Install the Agent-Based target cluster
+  import_playbook: install-agent-cluster.yml
+- name: Verify the installed target cluster
+  import_playbook: verify-target-cluster.yml

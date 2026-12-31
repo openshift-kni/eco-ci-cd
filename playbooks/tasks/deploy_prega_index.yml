@@ -26,7 +26,7 @@
         imageDigestMirrors: "{{ (prega_mirrors | from_yaml) | unique }}"
   vars:
     prega_repositories: >-
-      {{ lookup('ansible.builtin.file', 'prega-repositories.yml') | from_yaml }}
+      {{ lookup('ansible.builtin.file', playbook_dir ~ '/tasks/prega-repositories.yml') | from_yaml }}
     # OCP 5.x pre-GA operators reference images under the openshift5
     # namespace instead of openshift4, so translate for major version >= 5.
     prega_mirrors: |

@@ -59,9 +59,10 @@
 #     (default: x86_64)
 # - release_age_max_days: maximum age in days allowed for the release image resolved from
 #     the release stream (default: 10000)
-# - prega_min_version: minimum OCP version whose operators install from the pre-GA
-#     'prega-operator-index' CatalogSource; older versions install from
-#     'redhat-operators' (default: 5.1)
+# - prega_min_version: minimum OCP major.minor for the pre-GA catalog and
+#     Assisted Service mirror (default: 5.1). The mirror affects every
+#     installation on this hub. Existing unrelated mirrors are preserved.
+# - hypershift_prega_ca_bundle: optional extra PEM trust bundle for the mirror.
 # - lvm_storage_device_class: LVMS device class name (default: vg1)
 # - lvm_storage_device_paths: list of block devices for the LVMS volume group
 #     (default: [/dev/vdb])
@@ -78,8 +79,8 @@
 - name: Set OCP version facts
   hosts: bastion
   gather_facts: false
-  vars:
-    prega_min_version: "5.1"
+  vars_files:
+    - vars/hypershift-prega-mirror.yml
   tasks:
     - name: Ensure required variables are defined
       ansible.builtin.assert:
@@ -98,19 +99,11 @@
         ocp_version_release_age_max_days: "{{ release_age_max_days | default(10000) | int }}"
         ocp_version_facts_arch: "{{ arch | default('x86_64') }}"
 
-    - name: Set version for the rest of the playbook from the parsed facts
+    - name: Select the operator version and catalog from the parsed release
       ansible.builtin.set_fact:
-        version: "{{ ocp_version_facts_major }}.{{ ocp_version_facts_minor }}"
-
-    - name: Set Catalog source name
-      ansible.builtin.set_fact:
-        catalog_source_name: prega-operator-index
-      when: version is version(prega_min_version, '>=')
-
-    - name: Set Catalog source name to redhat-operators
-      ansible.builtin.set_fact:
-        catalog_source_name: redhat-operators
-      when: version is version(prega_min_version, '<')
+        version: "{{ hypershift_ocp_version }}"
+        catalog_source_name: >-
+          {{ 'prega-operator-index' if hypershift_use_prega | bool else 'redhat-operators' }}
 
     - name: Deploy Prega index operator
       ansible.builtin.import_tasks: tasks/deploy_prega_index.yml
@@ -156,11 +149,14 @@
 - name: Configure Hypershift Cluster
   hosts: bastion
   gather_facts: false
+  vars_files:
+    - vars/hypershift-prega-mirror.yml
   environment:
     K8S_AUTH_KUBECONFIG: "{{ kubeconfig }}"
   vars:
     arch: "x86_64"
-    version: "{{ ocp_version_facts_major }}.{{ ocp_version_facts_minor }}"
+    hypershift_override_annotation: unsupported.agent-install.openshift.io/assisted-service-configmap
+    hypershift_unrestricted_annotation: unsupported.agent-install.openshift.io/assisted-service-allow-unrestricted-image-pulls
     lvm_storage_device_class: "vg1"
     storage_class_name: "lvms-{{ lvm_storage_device_class }}"
     lvm_storage_device_paths:
@@ -283,15 +279,15 @@
           {{
             (os_images_response.content | from_json)
             | selectattr('cpu_architecture', 'equalto', arch)
-            | selectattr('openshift_version', 'equalto', version)
+            | selectattr('openshift_version', 'equalto', hypershift_ocp_version)
             | list
             | sort(attribute='version')
-            | last
+            | last | default({})
           }}
 
     - name: Fail if no matching OS image found
       ansible.builtin.fail:
-        msg: "No OS image found for arch='{{ arch }}' and ocp_version='{{ version }}'"
+        msg: "No OS image found for arch='{{ arch }}' and ocp_version='{{ hypershift_ocp_version }}'"
       when: latest_os_image is not defined or latest_os_image | length == 0
 
     - name: Build osImages list in AgentServiceConfig format
@@ -302,6 +298,10 @@
             version: "{{ latest_os_image.version }}"
             url: "{{ latest_os_image.url }}"
 
+    - name: Prepare the shared Assisted Service mirror for pre-GA hubs
+      ansible.builtin.include_tasks: tasks/hypershift_prega_assisted.yml
+      when: hypershift_use_prega | bool
+
     - name: Apply AgentServiceConfig custom resource
       kubernetes.core.k8s:
         state: present
@@ -310,7 +310,13 @@
           kind: AgentServiceConfig
           metadata:
             name: agent
+            annotations: >-
+              {{ {hypershift_unrestricted_annotation: 'true'}
+                 if hypershift_use_prega | bool else omit }}
           spec:
+            mirrorRegistryRef: >-
+              {{ {'name': hypershift_assisted_mirror_name}
+                 if hypershift_use_prega | bool else omit }}
             databaseStorage:
               accessModes:
                 - ReadWriteOnce
@@ -335,6 +341,10 @@
       register: agent_service_config_status
       until:
         - agent_service_config_status.resources | length > 0
+        - >-
+          not (hypershift_use_prega | bool) or
+          (agent_service_config_status.resources[0].spec.mirrorRegistryRef.name | default('')
+           == hypershift_assisted_mirror_name)
         - >-
           (agent_service_config_status.resources[0].status.conditions | default([]))
           | selectattr('type', 'equalto', 'DeploymentsHealthy')

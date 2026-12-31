@@ -10,18 +10,44 @@
       failed_when: false
       changed_when: false
 
-    - name: Extract matching tags from response
+    - name: Split release input for tag matching
+      ansible.builtin.set_fact:
+        ocp_version_facts_release_parts: "{{ ocp_version_facts_release.split('.') }}"
+
+    - name: Build tag name prefix pattern for major or minor release
+      ansible.builtin.set_fact:
+        _ocp_tag_name_pattern: >-
+          {%- if ocp_version_facts_release_parts | length == 2 -%}
+          ^{{ ocp_version_facts_release_parts[0] }}\.{{ ocp_version_facts_release_parts[1] }}\.{%- elif ocp_version_facts_release_parts | length == 1 -%}
+          ^{{ ocp_version_facts_release_parts[0] }}\.{%- endif -%}
+      when:
+        - api_response.status == 200
+        - api_response.json.tags is defined
+        - ocp_version_facts_release_parts | length < 3
+
+    - name: Extract matching Accepted tags (exact z-stream pin)
       ansible.builtin.set_fact:
         matching_tags: >-
           {{
             api_response.json.tags
-            | selectattr('name', 'search', '^' + ocp_version_facts_release)
+            | selectattr('name', 'equalto', ocp_version_facts_release)
             | selectattr('phase', 'equalto', 'Accepted')
             | list
           }}
       when:
         - api_response.status == 200
         - api_response.json.tags is defined
+        - ocp_version_facts_release_parts | length >= 3
+
+    - name: Extract matching Accepted tags (major or minor release prefix)
+      ansible.builtin.set_fact:
+        matching_tags: "{{ api_response.json.tags | selectattr('name', 'search', _ocp_tag_name_pattern) | selectattr('phase', 'equalto', 'Accepted') | list }}"
+      when:
+        - api_response.status == 200
+        - api_response.json.tags is defined
+        - ocp_version_facts_release_parts | length < 3
+        - _ocp_tag_name_pattern is defined
+        - _ocp_tag_name_pattern | length > 0
 
     - name: Set first matching tag if found
       ansible.builtin.set_fact:

@@ -6,6 +6,15 @@
 #   ansible-playbook collect-node-info.yml \
 #     -e spoke_cluster=spree-02 \
 #     -e spoke_kubeconfig=/path/to/spoke/kubeconfig
+#
+# Optional (ZTP config provenance): the node-info JSON records which ZTP
+# config produced the spoke, read from the hub's ArgoCD "clusters"
+# Application (repo, branch label and the actual synced commit, with a
+# commit-based link). Pass one of:
+#   -e hub_kubeconfig=/home/telcov10n/project/generated/kni-qe-71/auth/kubeconfig
+#   -e hub_cluster=kni-qe-71   (kubeconfig path derived from it)
+# With neither, or when ArgoCD is unreachable, the collection continues
+# and the reference is filled with 'unknown'.
 
 - name: Collect node information from spoke cluster
   hosts: bastion

@@ -53,7 +53,8 @@
               'report_headline': node_info.report_headline | default(''),
               'manifests': node_info.manifests | default({}),
               'hardware_details': node_info.hardware_details | default({}),
-              'node_name': node_info.node_name | default('')
+              'node_name': node_info.node_name | default(''),
+              'ztp_config': node_info.ztp_config | default({})
             })
           }}
 

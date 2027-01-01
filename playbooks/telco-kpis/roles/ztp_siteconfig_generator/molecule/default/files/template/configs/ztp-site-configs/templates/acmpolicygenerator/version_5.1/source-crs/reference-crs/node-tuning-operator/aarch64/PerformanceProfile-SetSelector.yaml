@@ -1,0 +1,8 @@
+apiVersion: performance.openshift.io/v2
+kind: PerformanceProfile
+metadata:
+  name: openshift-node-performance-profile
+spec:
+  kernelPageSize: 64k
+  realTimeKernel:
+    enabled: false

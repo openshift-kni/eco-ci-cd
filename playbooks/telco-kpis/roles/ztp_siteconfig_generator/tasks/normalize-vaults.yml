@@ -1,0 +1,15 @@
+---
+# The Vault mount stores flat string values only (nested maps/arrays are
+# rejected), so complex node data is kept as flat keys:
+#   sriov_nics_fronthaul / sriov_nics_midhaul, and CSV disabled_nics.
+# Rebuild the structured shape the templates expect.
+- name: Initialise the normalized vault map
+  ansible.builtin.set_fact:
+    _ztp_normalized_vaults: {}
+
+- name: Normalize each spoke's vault data
+  ansible.builtin.include_tasks: normalize-spoke.yml
+  loop: "{{ spoke_profiles | map(attribute='spoke') | list }}"
+  loop_control:
+    loop_var: ztp_spoke
+    label: "{{ ztp_spoke }}"

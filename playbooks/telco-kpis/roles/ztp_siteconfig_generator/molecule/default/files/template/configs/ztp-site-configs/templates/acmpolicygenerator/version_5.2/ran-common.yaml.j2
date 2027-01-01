@@ -1,0 +1,52 @@
+---
+# Fixture-slimmed copy of the real ran-common.yaml.j2: the common-config-policy
+# catalog loop and the monitoring workaround, without the subscriptions list
+# (the real tree's source-crs set is too large for the fixture). The loop and
+# the surrounding policy scaffolding must stay in sync with the real template.
+apiVersion: policy.open-cluster-management.io/v1
+kind: PolicyGenerator
+metadata:
+    name: common
+placementBindingDefaults:
+    name: common-placement-binding
+policyDefaults:
+    namespace: ztp-common
+    placement:
+        labelSelector:
+            matchExpressions:
+                - key: common
+                  operator: In
+                  values:
+                    - "true"
+    remediationAction: inform
+    severity: low
+    namespaceSelector:
+        exclude:
+            - kube-*
+        include:
+            - '*'
+    evaluationInterval:
+        compliant: 10m
+        noncompliant: 10s
+policies:
+    - name: common-config-policy
+      policyAnnotations:
+        ran.openshift.io/ztp-deploy-wave: "1"
+      manifests:
+{% for name, cat in ztp_catalogs.items() if cat and cat.image %}
+        - path: source-crs/reference-crs/DefaultCatsrc.yaml
+          patches:
+            - metadata:
+                name: {{ name }}
+              spec:
+                displayName: {{ cat.display | default(name) }}
+                image: {{ cat.image }}
+{% endfor %}
+        # Workaround for OCPBUGS-65953 until fixed
+        - path: source-crs/reference-crs/ReduceMonitoringFootprint.yaml
+          patches:
+            - data:
+                $patch: replace
+                config.yaml: |
+                  alertmanagerMain:
+                    enabled: false

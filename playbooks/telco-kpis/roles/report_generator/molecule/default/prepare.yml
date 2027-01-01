@@ -44,6 +44,14 @@
             "architecture": "x86_64",
             "threads_per_core": "2",
             "kernel_cmdline": "BOOT_IMAGE=(hd0,gpt3)/ostree/rhcos-... isolcpus=2-19,22-39",
+            "ztp_config": {
+              "repo_url": "https://gitlab.cee.redhat.com/telcov10n/kpi.git",
+              "branch": "ztp/5.1-spree-02-baseline",
+              "commit": "7b2be57ce76d1532e5550175ac17fa8d14098e8b",
+              "commit_url": "https://gitlab.cee.redhat.com/telcov10n/kpi/-/commit/7b2be57ce76d1532e5550175ac17fa8d14098e8b",
+              "path": "ztp-site-configs/5.1/spree-02/baseline/clusterinstance",
+              "status": "synced"
+            },
             "performance_profiles_yaml": "-   apiVersion: performance.openshift.io/v2\n    kind: PerformanceProfile\n    metadata:\n        name: openshift-node-performance-profile\n    spec:\n        cpu:\n            isolated: 2-19,22-39\n            reserved: 0-1,20-21\n        hugepages:\n            defaultHugepagesSize: 1G\n            pages:\n            -   count: 32\n                size: 1G\n        realTimeKernel:\n            enabled: false\n        workloadHints:\n            realTime: true\n"
           }
         dest: "{{ shared_artifact_dir }}/node-info-{{ spoke_cluster }}.json"

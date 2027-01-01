@@ -1,0 +1,26 @@
+apiVersion: policy.open-cluster-management.io/v1
+kind: PolicyGenerator
+metadata:
+  name: group-du-sno-arm64
+policyDefaults:
+  placement:
+    labelSelector:
+      matchExpressions:
+        - key: group-du-sno-arm64
+          operator: Exists
+policies:
+  - name: group-du-sno-arm64-config-policy
+    manifests:
+      - path: source-crs/reference-crs/node-tuning-operator/aarch64/PerformanceProfile-SetSelector.yaml
+        patches:
+          - spec:
+              cpu:
+                isolated: 4-71
+                reserved: 0-3
+              numa:
+                topologyPolicy: none
+              realTimeKernel:
+                enabled: false
+      - path: source-crs/reference-crs/node-tuning-operator/TunedPerformancePatch.yaml
+      - path: source-crs/optional-extra-manifest/enable-crun-master.yaml
+      - path: source-crs/optional-extra-manifest/enable-crun-worker.yaml

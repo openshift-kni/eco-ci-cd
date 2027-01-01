@@ -1,0 +1,2 @@
+extra-manifest/01-test.yaml
+custom-manifest/02-test.yaml

@@ -12,6 +12,9 @@
 #   target_repo_url, target_git_branch, target_repo_path (default
 #   ztp-site-configs; empty writes the tree at the branch root)
 #   git_repo_token      GitLab token (HTTPS oauth2)
+#   spoke_hubs          optional spoke->hub name map recorded in the
+#                       generation metadata (deploy-spoke-ztp.yml validates
+#                       the deploying hub against it)
 #   disable_image_signature_validation  false (default: keep sigstore
 #                       verification, never include the MachineConfig),
 #                       auto (include it on OCP >= 5.0 only), true (always)

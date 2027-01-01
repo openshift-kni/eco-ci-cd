@@ -130,6 +130,7 @@
           - (_meta.results[0].stdout | from_yaml).target.path == mol_out
           - (_meta.results[0].stdout | from_yaml).selections | length == mol_spoke_profiles | length
           - item.path == mol_out ~ '/' ~ ocp_version ~ '/' ~ item.spoke ~ '/' ~ item.profile
+          - item.hub == mol_spoke_hubs[item.spoke]
         quiet: true
       loop: "{{ (_meta.results[0].stdout | from_yaml).selections }}"
       loop_control:
@@ -151,6 +152,7 @@
           - (item.stdout | from_yaml).target.path == mol_out ~ '/' ~ ocp_version ~ '/' ~ item.item.spoke ~ '/' ~ item.item.profile
           - (item.stdout | from_yaml).selections | length == 1
           - (item.stdout | from_yaml).selections[0].spoke == item.item.spoke
+          - (item.stdout | from_yaml).selections[0].hub == mol_spoke_hubs[item.item.spoke]
         quiet: true
       loop: "{{ _spoke_meta.results }}"
       loop_control:

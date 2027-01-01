@@ -175,6 +175,10 @@
   hosts: bastion
   gather_facts: false
   tasks:
+    - name: Refuse a branch generated on another hub
+      ansible.builtin.include_tasks: tasks/validate_ztp_generation_hub.yml
+      when: spoke_cluster is defined
+
     - name: Ensure the ArgoCD repository credential
       ansible.builtin.include_tasks: tasks/ensure_argocd_repo.yml
       when:

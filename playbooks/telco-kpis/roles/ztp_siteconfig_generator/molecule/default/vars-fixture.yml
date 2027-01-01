@@ -182,10 +182,18 @@ mol_spoke_dns:
 
 ssh_public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexampleKeyForTestsOnly test@example.com
 
+mol_spoke_hubs:
+  node-a: hub-alpha
+  node-b: hub-alpha
+  node-c: hub-beta
+  node-d: hub-beta
+  node-e: hub-gamma
+
 ocp_version: "5.1"
 spoke_profiles: "{{ mol_spoke_profiles }}"
 spoke_vaults: "{{ mol_spoke_vaults }}"
 spoke_dns: "{{ mol_spoke_dns }}"
+spoke_hubs: "{{ mol_spoke_hubs }}"
 template_repo_url: "file://{{ mol_root }}/template-src"
 template_repo_branch: ztp-site-configs-templates
 template_repo_path: configs/ztp-site-configs/templates

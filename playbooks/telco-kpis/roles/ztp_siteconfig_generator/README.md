@@ -18,6 +18,7 @@ branch.
 | `target_repo_url`, `target_git_branch`, `target_repo_path` | where to push; each spoke is written under `<target_repo_path>/<ocp_version>/<spoke>/<profile>/` (default `ztp-site-configs`) |
 | `git_repo_token` | GitLab token; not needed when both URLs are `file://`/local |
 | `commit_output_file` | optional controller-side file that receives the pushed commit SHA |
+| `spoke_hubs` | optional spoke→hub map recorded per selection in the generation metadata (`unknown` when absent); deploy-spoke-ztp.yml refuses a branch whose recorded hub differs from the deploying hub |
 | `dry_run` | render + validate + archive a preview, never push |
 | `disable_image_signature_validation` | `false` (default: keep sigstore verification, never include the MachineConfig), `auto` (each spoke's extra-manifests-cm carries the disable-image-sig-validation MachineConfig on OCP >= 5.0, keeping verification on older versions) or `true` (always include it). The MachineConfig sets the installed node's containers `policy.json` to `insecureAcceptAnything`, so nodes accept unsigned release/component images — the generation-side mitigation for arm64 spokes on `-multi` releases whose hub mirror lacks the per-arch entry signature. It does not affect the discovery-time `ignitionConfigOverride`. |
 | `overwrite_branch` | allow replacing an existing target branch |

@@ -1,0 +1,118 @@
+---
+# Refuse to deploy a generated ZTP config that was rendered for another hub.
+#
+# The generator records the generating hub per spoke in
+# generation-metadata.yaml. A mismatch means the ClusterInstance carries the
+# other hub's DNS (and mirror) — e.g. after a run on a different hub
+# overwrote the branch — so deploying it from this hub would silently point
+# the spoke at the wrong bastion. The file sits next to the clusterinstance
+# path, so the check also works for pre-generated branches (candidate lanes)
+# and leaves static branches without the metadata untouched.
+
+- name: Work out whether the generating-hub check can run
+  ansible.builtin.set_fact:
+    _ztp_hub_check_ready: >-
+      {{ (ztp_validate_generation_hub | default(true)) | bool
+         and (ztp_git_repo_url | default('')) | length > 0
+         and (ztp_git_branch | default('')) | length > 0
+         and (ztp_clusters_git_path | default('')) | length > 0
+         and (spoke_cluster | default('')) | length > 0
+         and (hub_cluster | default('')) | length > 0
+         and (git_repo_token | default('')) | length > 0 }}
+  when: spoke_cluster is defined
+
+- name: Skip the generating-hub check
+  ansible.builtin.debug:
+    msg: >-
+      Skipping the generating-hub check: {{ 'disabled with ztp_validate_generation_hub=false'
+      if not (ztp_validate_generation_hub | default(true)) | bool
+      else 'needs ztp_git_repo_url, ztp_git_branch, ztp_clusters_git_path,'
+      ~ ' spoke_cluster, hub_cluster and git_repo_token' }}
+  when:
+    - spoke_cluster is defined
+    - not _ztp_hub_check_ready | bool
+
+- name: Validate the generating hub recorded in the ZTP branch
+  when:
+    - spoke_cluster is defined
+    - _ztp_hub_check_ready | bool
+  block:
+    - name: Create a temporary checkout for the generation metadata
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: ztp-hub-check-
+      register: _ztp_hub_check_dir
+
+    - name: Clone the ZTP branch (TLS verified against the bastion trust store)
+      ansible.builtin.command:
+        argv:
+          - git
+          - clone
+          - --depth=1
+          - --branch
+          - "{{ ztp_git_branch }}"
+          - "{{ _ztp_hub_check_repo }}"
+          - "{{ _ztp_hub_check_dir.path }}"
+      vars:
+        _ztp_hub_check_repo: >-
+          {{ ztp_git_repo_url | regex_replace('^https://', 'https://oauth2:' ~ git_repo_token ~ '@') }}
+      no_log: "{{ ansible_verbosity < 3 }}"
+      changed_when: true
+
+    - name: Check for the generation metadata
+      ansible.builtin.stat:
+        path: "{{ _ztp_hub_check_dir.path }}/{{ ztp_clusters_git_path | dirname }}/generation-metadata.yaml"
+      register: _ztp_hub_check_stat
+
+    - name: Read the spoke's generation metadata
+      when: _ztp_hub_check_stat.stat.exists
+      ansible.builtin.slurp:
+        src: "{{ _ztp_hub_check_dir.path }}/{{ ztp_clusters_git_path | dirname }}/generation-metadata.yaml"
+      register: _ztp_hub_check_b64
+
+    - name: Parse the recorded generating hub
+      when: _ztp_hub_check_stat.stat.exists
+      ansible.builtin.set_fact:
+        _ztp_recorded_hub: >-
+          {{ (_ztp_hub_check_b64.content | b64decode | from_yaml).selections
+             | default([]) | selectattr('spoke', 'equalto', spoke_cluster)
+             | map(attribute='hub') | first | default('') }}
+
+    - name: Warn about metadata without the generating hub
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: the generation metadata for spoke {{ spoke_cluster }} on branch
+          {{ ztp_git_branch }} records no generating hub (the branch predates the
+          field or was not produced by the generator) — cannot validate the hub;
+          regenerate the branch to enable the check.
+      when:
+        - _ztp_hub_check_stat.stat is defined
+        - _ztp_hub_check_stat.stat.exists
+        - _ztp_recorded_hub | default('') | length == 0
+
+    - name: Refuse a branch generated on another hub
+      when:
+        - _ztp_hub_check_stat.stat is defined
+        - _ztp_hub_check_stat.stat.exists
+        - _ztp_recorded_hub | default('') | length > 0
+      ansible.builtin.assert:
+        that:
+          - _ztp_recorded_hub == hub_cluster
+        fail_msg: >-
+          The generated config for spoke {{ spoke_cluster }} on branch
+          {{ ztp_git_branch }} was rendered for hub '{{ _ztp_recorded_hub }}' but
+          this deploy runs from hub '{{ hub_cluster }}': its ClusterInstance
+          carries '{{ _ztp_recorded_hub }}''s bastion as DNS. Regenerate the
+          branch from hub '{{ hub_cluster }}' or deploy it from
+          '{{ _ztp_recorded_hub }}'.
+        success_msg: >-
+          Generating-hub check passed: branch {{ ztp_git_branch }} was rendered
+          for hub '{{ _ztp_recorded_hub }}' and is deployed from the same hub.
+        quiet: true
+
+  always:
+    - name: Remove the temporary checkout
+      ansible.builtin.file:
+        path: "{{ _ztp_hub_check_dir.path }}"
+        state: absent
+      when: _ztp_hub_check_dir.path is defined

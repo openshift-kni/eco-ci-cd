@@ -16,6 +16,7 @@ selections:
 {% for selection in (ztp_metadata_selections | default(spoke_profiles)) | sort(attribute='spoke') %}
   - spoke: "{{ selection.spoke }}"
     profile: "{{ selection.profile }}"
+    hub: "{{ spoke_hubs[selection.spoke] | default('unknown') }}"
     dns_server: "{{ spoke_dns[selection.spoke] }}"
 {% if selection.output_path is defined %}
     path: "{{ selection.output_path }}"
